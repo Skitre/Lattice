@@ -34,5 +34,13 @@ let package = Package(
             name: "LatticeCoreTests",
             dependencies: ["LatticeCore"]
         ),
+        .testTarget(
+            name: "LatticeSystemTests",
+            dependencies: ["LatticeCore", "LatticeSystem"]
+        ),
+        .testTarget(
+            name: "LatticeOrchestratorTests",
+            dependencies: ["LatticeCore", "LatticeSystem", "LatticeOrchestrator"]
+        ),
     ]
 )

@@ -44,6 +44,7 @@ public final class TilingController {
     public private(set) var focusedStackBadge: TileStackBadge?
     public private(set) var focusedStackWindows: [ManagedWindow] = []
     public private(set) var stackedTileOverlays: [StackedTileOverlayItem] = []
+    public private(set) var dividerOverlays: [DividerOverlayItem] = []
     public private(set) var isOverviewVisible = false
     public private(set) var overviewSnapshot: OverviewSnapshot?
     public private(set) var shortcutConflicts: [HotKeyAction: ShortcutConflict] = [:]
@@ -56,6 +57,8 @@ public final class TilingController {
     public private(set) var isFocusedWindowZoomed = false
     public private(set) var dropHighlight: DropHighlightState?
     public private(set) var isDragging = false
+    public private(set) var isDividerDragging = false
+    public private(set) var isCardDragging = false
     public private(set) var isRunning = false
 
     private var workspaceState: WorkspaceState
@@ -64,7 +67,7 @@ public final class TilingController {
     private let observer: WindowObserver
     private let mouseMonitor: MouseMonitor
     private let hotKeyCenter: HotKeyCenter
-    private let liveFramePusher = LiveFramePusher()
+    private let liveFramePusher: LiveFramePusher
 
     private var lastSnapshot: WindowSnapshot?
     private var lastWindowLookup: [WindowID: ManagedWindow] = [:]
@@ -84,6 +87,7 @@ public final class TilingController {
     private var pendingSetupExpiry: Date?
     private var pinnedDisplayOverrides: [WindowID: (displayID: DisplayID, deadline: Date)] = [:]
     private var dragSession: DragSession?
+    private var dividerDragSession: DividerDragSession?
     private var cardDragSession: CardDragSession?
 
     private struct DropTarget {
@@ -101,12 +105,12 @@ public final class TilingController {
     }
 
     private struct DragSession {
-        let windowID: WindowID
+        var windowID: WindowID
         let displayID: DisplayID
         let slotIndex: Int?
         let isResizeEdgeHit: Bool
         let isOverflowFloat: Bool
-        let initialFrame: Rect
+        var initialFrame: Rect
         var kind: DragKind
         var lastSampleTime: Date
         var pendingDropTarget: DropTarget?
@@ -114,7 +118,29 @@ public final class TilingController {
         var activeResizeEdges: ResizeEdges = []
         var resizeAnchorMouseAX: Point?
         var resizeAnchorFrame: Rect?
+        var initialFrames: [WindowID: Rect] = [:]
         var lastPreviewedFrames: [WindowID: Rect] = [:]
+        var tuckedWindowIDs: Set<WindowID> = []
+        var activelyTuckedWindowIDs: Set<WindowID> = []
+        var dynamicTuckSpecsByWindow: [WindowID: BackgroundTuckSpec] = [:]
+        var dynamicTuckOrigins: [WindowID: Point] = [:]
+    }
+
+    private struct DividerDragSession {
+        let divider: TileDivider
+        let display: DisplayInfo
+        let primaryHeight: Double
+        let initialWorkspace: DisplayWorkspace
+        let initialTileFrames: [Rect]
+        let initialFrames: [WindowID: Rect]
+        let slotIndexByWindow: [WindowID: Int]
+        let tuckedWindowIDs: Set<WindowID>
+        let activelyTuckedWindowIDs: Set<WindowID>
+        let dynamicTuckSpecsByWindow: [WindowID: BackgroundTuckSpec]
+        var dynamicTuckOrigins: [WindowID: Point] = [:]
+        var pendingSplitWeights: SplitWeights?
+        var lastSentFrames: [WindowID: Rect] = [:]
+        var lastDividerAppKitRect: Rect?
     }
 
     private struct CardDragSession {
@@ -124,12 +150,25 @@ public final class TilingController {
         var pendingDropTarget: DropTarget?
     }
 
-    public init(
+    public convenience init(
         preferences: PreferencesStore = PreferencesStore(),
         permissionManager: PermissionManager = PermissionManager()
     ) {
+        self.init(
+            preferences: preferences,
+            permissionManager: permissionManager,
+            liveFramePusher: LiveFramePusher()
+        )
+    }
+
+    internal init(
+        preferences: PreferencesStore,
+        permissionManager: PermissionManager,
+        liveFramePusher: LiveFramePusher
+    ) {
         self.preferences = preferences
         self.permissionManager = permissionManager
+        self.liveFramePusher = liveFramePusher
         self.workspaceState = WorkspaceState(
             defaultLayoutMode: preferences.preferences.defaultLayoutMode,
             defaultMaxTiles: preferences.preferences.tilingConfig.defaultMaxTiles
@@ -189,10 +228,7 @@ public final class TilingController {
         pendingSetupCleanupTask = nil
         setupStatusClearTask?.cancel()
         setupStatusClearTask = nil
-        if dragSession != nil {
-            liveFramePusher.endSessionAndWait()
-        }
-        dragSession = nil
+        abortActiveDragSessions(scheduleReconcile: false)
         centeredFloatPositionedIDs.removeAll()
         pendingTitleRuleDeadlines.removeAll()
         pendingSetupTargets.removeAll()
@@ -206,11 +242,9 @@ public final class TilingController {
         hotKeyCenter.unregisterAll()
         borderTargetRect = nil
         stackedTileOverlays = []
+        dividerOverlays = []
         isOverviewVisible = false
         overviewSnapshot = nil
-        cardDragSession = nil
-        dropHighlight = nil
-        isDragging = false
     }
 
     public var currentLayoutMode: LayoutMode {
@@ -335,11 +369,14 @@ public final class TilingController {
         preferences.preferences.isPaused.toggle()
         if preferences.preferences.isPaused {
             settleRecheckTask?.cancel()
+            settleRecheckTask = nil
+            abortActiveDragSessions(scheduleReconcile: false)
             lastOverflowWindowNames = []
             borderTargetRect = nil
             focusedStackBadge = nil
             focusedStackWindows = []
             stackedTileOverlays = []
+            dividerOverlays = []
             closeOverview()
             dropHighlight = nil
         } else {
@@ -575,6 +612,8 @@ public final class TilingController {
             return
         }
 
+        abortActiveDragSessions(scheduleReconcile: false)
+
         if preferences.preferences.isPaused {
             preferences.preferences.isPaused = false
         }
@@ -806,6 +845,9 @@ public final class TilingController {
     }
 
     public func openOverview() {
+        settleRecheckTask?.cancel()
+        settleRecheckTask = nil
+        abortActiveDragSessions(scheduleReconcile: false)
         permissionManager.refresh()
         guard permissionManager.isTrusted else { return }
 
@@ -815,6 +857,7 @@ public final class TilingController {
         isOverviewVisible = true
         borderTargetRect = nil
         stackedTileOverlays = []
+        dividerOverlays = []
     }
 
     public func closeOverview() {
@@ -922,9 +965,13 @@ public final class TilingController {
     }
 
     public func beginCardDrag(windowID: WindowID, sourceDisplayID: DisplayID, sourceSlotIndex: Int) {
+        settleRecheckTask?.cancel()
+        settleRecheckTask = nil
+        abortActiveDragSessions(scheduleReconcile: false)
+
         guard permissionManager.isTrusted, !preferences.preferences.isPaused else { return }
         observer.isInteractionPaused = true
-        settleRecheckTask?.cancel()
+        isCardDragging = true
         cardDragSession = CardDragSession(
             windowID: windowID,
             sourceDisplayID: sourceDisplayID,
@@ -948,12 +995,12 @@ public final class TilingController {
     }
 
     public func finishCardDrag(at pointAX: Point, modifiers: NSEvent.ModifierFlags) {
-        observer.isInteractionPaused = false
-        let finished = cardDragSession
+        guard let session = cardDragSession else { return }
         cardDragSession = nil
+        isCardDragging = false
+        observer.isInteractionPaused = false
         dropHighlight = nil
 
-        guard let session = finished else { return }
         let target = resolveDropTarget(
             at: pointAX,
             modifiers: modifiers,
@@ -1045,8 +1092,10 @@ public final class TilingController {
     }
 
     public func cancelCardDrag() {
-        observer.isInteractionPaused = false
+        guard cardDragSession != nil else { return }
         cardDragSession = nil
+        isCardDragging = false
+        observer.isInteractionPaused = false
         dropHighlight = nil
         refreshFocusAndBorder()
     }
@@ -1179,6 +1228,7 @@ public final class TilingController {
             focusedStackBadge = nil
             focusedStackWindows = []
             stackedTileOverlays = []
+            dividerOverlays = []
             lastOverflowWindowNames = []
             return
         }
@@ -1194,6 +1244,7 @@ public final class TilingController {
             focusedStackBadge = nil
             focusedStackWindows = []
             stackedTileOverlays = []
+            dividerOverlays = []
             return
         }
 
@@ -1208,6 +1259,7 @@ public final class TilingController {
             focusedStackBadge = nil
             focusedStackWindows = []
             stackedTileOverlays = []
+            dividerOverlays = []
             return
         }
 
@@ -1283,17 +1335,32 @@ public final class TilingController {
             break
         }
 
-        guard !isScreenLocked, dragSession == nil, cardDragSession == nil else { return }
+        guard !isScreenLocked else { return }
+
+        // Space or display-topology transitions invalidate in-flight drag coordinates/surfaces,
+        // so always abort any active drag session cleanly before handling them.
+        switch event {
+        case .spaceChanged:
+            abortActiveDragSessions(scheduleReconcile: false)
+            handleSpaceChanged()
+            return
+        case .screensChanged:
+            abortActiveDragSessions(scheduleReconcile: false)
+            retileAll()
+            return
+        default:
+            break
+        }
+
+        guard dragSession == nil, dividerDragSession == nil, cardDragSession == nil else { return }
         switch event {
         case .focusChanged:
             refreshFocusAndBorder()
         case .borderRefreshOnly:
             refreshBorderFrameOnly()
-        case .spaceChanged:
-            handleSpaceChanged()
-        case .windowsChanged, .screensChanged, .appTerminated:
+        case .windowsChanged, .appTerminated:
             retileAll()
-        case .screenLocked, .screenUnlocked:
+        case .spaceChanged, .screensChanged, .screenLocked, .screenUnlocked:
             break
         }
     }
@@ -1312,21 +1379,25 @@ public final class TilingController {
         pendingSetupCleanupTask = nil
         setupStatusClearTask?.cancel()
         setupStatusClearTask = nil
-        if dragSession != nil {
+        if dragSession != nil || dividerDragSession != nil {
             liveFramePusher.endSessionAndWait()
         }
         dragSession = nil
+        dividerDragSession = nil
         cardDragSession = nil
         pendingSetupTargets.removeAll()
         pendingSetupExpiry = nil
         pinnedDisplayOverrides.removeAll()
         setupStatusMessage = nil
         isDragging = false
+        isDividerDragging = false
+        isCardDragging = false
         observer.isInteractionPaused = false
         borderTargetRect = nil
         focusedStackBadge = nil
         focusedStackWindows = []
         stackedTileOverlays = []
+        dividerOverlays = []
         dropHighlight = nil
         closeOverview()
     }
@@ -1347,10 +1418,11 @@ public final class TilingController {
         spaceChangeCooldownTask?.cancel()
         borderTargetRect = nil
         stackedTileOverlays = []
+        dividerOverlays = []
         closeOverview()
         spaceChangeCooldownTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(320))
-            guard !Task.isCancelled, let self, self.dragSession == nil, self.cardDragSession == nil else { return }
+            guard !Task.isCancelled, let self, self.dragSession == nil, self.dividerDragSession == nil, self.cardDragSession == nil else { return }
             self.retileAll()
         }
     }
@@ -1367,6 +1439,23 @@ public final class TilingController {
     }
 
     private func handleHotKey(_ action: HotKeyAction) {
+        // Any global shortcut pressed mid-drag (e.g. pause, overview, layout switch, zoom) must first
+        // unwind the active drag session so tucked siblings and AXEnhancedUserInterface are restored.
+        // Only pause/overview suppress follow-up overlay refresh & settle reconciliation; retiling
+        // hotkeys naturally cancel `settleRecheckTask`, while non-retiling / early-returning hotkeys
+        // keep the settle recheck so timed-out slow apps still reconcile.
+        let suppressesReconcile: Bool = {
+            switch action {
+            case .togglePause:
+                return !preferences.preferences.isPaused
+            case .toggleOverview:
+                return !isOverviewVisible
+            default:
+                return false
+            }
+        }()
+        abortActiveDragSessions(scheduleReconcile: !suppressesReconcile)
+
         switch action {
         case .layoutGrid: setLayoutMode(.grid)
         case .layoutColumns: setLayoutMode(.columns)
@@ -1399,21 +1488,420 @@ public final class TilingController {
         applySetup(id: setup.id)
     }
 
+    // MARK: - Interactive Divider Overlay Drag State Machine
+
+    public func beginDividerDrag(_ divider: TileDivider, at pointAX: Point) -> Rect? {
+        settleRecheckTask?.cancel()
+        settleRecheckTask = nil
+        abortActiveDragSessions(scheduleReconcile: false)
+
+        guard permissionManager.isTrusted,
+              !preferences.preferences.isPaused,
+              let snapshot = lastSnapshot,
+              let display = snapshot.displays.first(where: { $0.id == divider.displayID }),
+              let prevResult = lastResultsByDisplay[divider.displayID],
+              prevResult.tileFrames.count >= 2
+        else {
+            return nil
+        }
+
+        let ws = workspaceState.workspace(for: divider.displayID)
+        let config = preferences.preferences.tilingConfig
+
+        observer.isInteractionPaused = true
+        isDragging = true
+        isDividerDragging = true
+        liveFramePusher.beginSession()
+
+        // Immediately pre-tuck all hidden stacked background windows on affected slots
+        // into their safe intersection `rMin ∩ rMax` so they NEVER peek out or steal AX bandwidth.
+        let tuckSpecs = SplitResizer.computeBackgroundTuckSpecs(
+            divider: divider,
+            workspace: ws,
+            initialTileFrames: prevResult.tileFrames,
+            windowLookup: lastWindowLookup,
+            bounds: display.visibleFrame,
+            config: config
+        )
+        let activeTuckSpecs = tuckSpecs.filter { !$0.alreadyParked }
+        let tuckUpdates = buildLiveTuckUpdates(from: activeTuckSpecs, snapshot: snapshot)
+        let tuckedSlotIndices = Set(tuckSpecs.map(\.slotIndex))
+
+        // Ensure each multi-window slot's active window is strictly above its hidden siblings before tucking.
+        for slotIdx in tuckedSlotIndices where ws.tiles.indices.contains(slotIdx) {
+            if let activeAX = snapshot.elements[ws.tiles[slotIdx].activeWindowID] {
+                accessibilityClient.raiseOnly(activeAX)
+            }
+        }
+
+        if !tuckUpdates.isEmpty {
+            observer.suppressSelfMutations(duration: 0.45)
+            liveFramePusher.pushTucks(tuckUpdates)
+        }
+
+        var slotIndexByWindow: [WindowID: Int] = [:]
+        for (slotIdx, slot) in ws.tiles.enumerated() {
+            for winID in slot.windowIDs {
+                slotIndexByWindow[winID] = slotIdx
+            }
+        }
+        var dynamicSpecs: [WindowID: BackgroundTuckSpec] = [:]
+        for spec in tuckSpecs where spec.requiresDynamicPositioning {
+            dynamicSpecs[spec.windowID] = spec
+        }
+
+        let primaryHeight = resolvePrimaryHeight(fallback: snapshot.primaryHeight)
+        let initialAppKit = axRectToAppKitRect(divider.hitRectAX, primaryHeight: primaryHeight)
+
+        dividerDragSession = DividerDragSession(
+            divider: divider,
+            display: display,
+            primaryHeight: primaryHeight,
+            initialWorkspace: ws,
+            initialTileFrames: prevResult.tileFrames,
+            initialFrames: prevResult.frames,
+            slotIndexByWindow: slotIndexByWindow,
+            tuckedWindowIDs: Set(tuckSpecs.map(\.windowID)),
+            activelyTuckedWindowIDs: Set(tuckUpdates.map(\.windowID)),
+            dynamicTuckSpecsByWindow: dynamicSpecs,
+            dynamicTuckOrigins: [:],
+            pendingSplitWeights: ws.splitWeights,
+            lastSentFrames: [:],
+            lastDividerAppKitRect: initialAppKit
+        )
+
+        return initialAppKit
+    }
+
+    public func updateDividerDrag(at pointAX: Point) -> Rect? {
+        guard var session = dividerDragSession, let snapshot = lastSnapshot else { return nil }
+
+        let config = preferences.preferences.tilingConfig
+        let padding = max(0, config.outerPadding)
+        let inner = session.display.visibleFrame.insetBy(dx: padding, dy: padding)
+        let axisPos = (session.divider.axis == .vertical) ? pointAX.x : pointAX.y
+
+        guard let newWeights = SplitResizer.applyDividerDrag(
+            divider: session.divider,
+            workspace: session.initialWorkspace,
+            initialTileFrames: session.initialTileFrames,
+            axisPosition: axisPos,
+            innerBounds: inner,
+            gap: max(0, config.windowGap)
+        ) else {
+            return session.lastDividerAppKitRect
+        }
+
+        let effectiveLookup = effectiveWindowLookupForLiveDrag(config: config)
+        let hasObservedMinSizes = config.respectMinimumSizes && !liveFramePusher.observedTuckedMinSizes().isEmpty
+        if newWeights == session.pendingSplitWeights && !hasObservedMinSizes {
+            return session.lastDividerAppKitRect
+        }
+
+        var previewWS = session.initialWorkspace
+        previewWS.splitWeights = newWeights
+        let previewResult = LayoutEngine.computeWorkspaceLayout(
+            workspace: previewWS,
+            windowLookup: effectiveLookup,
+            bounds: session.display.visibleFrame,
+            config: config
+        )
+
+        let activeWindowIDs = Set(previewWS.tiles.map(\.activeWindowID))
+        var updates: [LiveFrameUpdate] = []
+        updates.reserveCapacity(previewWS.tiles.count + session.dynamicTuckSpecsByWindow.count)
+
+        // Push ONLY active foreground windows whose target actually changed relative to their initial/last-sent
+        // layout frame; tucked background windows stay safely parked and consume 0 AX IPCs during the drag!
+        for (winID, targetRect) in previewResult.frames where !session.tuckedWindowIDs.contains(winID) {
+            guard let axEl = snapshot.elements[winID],
+                  let win = lastWindowLookup[winID]
+            else {
+                continue
+            }
+            let prevRect = session.lastSentFrames[winID] ?? session.initialFrames[winID] ?? win.frame
+            guard !prevRect.approximatelyEquals(targetRect, tolerance: 0.5) else {
+                continue
+            }
+            session.lastSentFrames[winID] = targetRect
+            updates.append(
+                LiveFrameUpdate(
+                    windowID: winID,
+                    pid: win.pid,
+                    element: axEl,
+                    appElement: snapshot.appElements[win.pid],
+                    targetFrame: targetRect,
+                    previousFrame: win.frame,
+                    isPriorityForeground: activeWindowIDs.contains(winID),
+                    slotKey: session.slotIndexByWindow[winID]
+                )
+            )
+        }
+
+        // For rare translating slots where rMin ∩ rMax was disjoint (e.g. ultrawide Slot 1 with skewed weights),
+        // keep the pre-shrunk background window inside its live tile using position-only updates (0 setSize reflows).
+        if !session.dynamicTuckSpecsByWindow.isEmpty {
+            let actualTucked = liveFramePusher.actualTuckedFrames()
+            for (winID, spec) in session.dynamicTuckSpecsByWindow {
+                guard previewResult.tileFrames.indices.contains(spec.slotIndex),
+                      let axEl = snapshot.elements[winID],
+                      let win = lastWindowLookup[winID]
+                else {
+                    continue
+                }
+                let liveTile = previewResult.tileFrames[spec.slotIndex]
+                let currentSize = actualTucked[winID]?.size ?? spec.targetSize
+                let currentOrigin = session.dynamicTuckOrigins[winID] ?? actualTucked[winID]?.origin ?? spec.safeOrigin
+                if let nextOrigin = SplitResizer.clampedTuckOrigin(
+                    currentOrigin: currentOrigin,
+                    tuckedSize: currentSize,
+                    within: liveTile
+                ) {
+                    session.dynamicTuckOrigins[winID] = nextOrigin
+                    updates.append(
+                        LiveFrameUpdate(
+                            windowID: winID,
+                            pid: win.pid,
+                            element: axEl,
+                            appElement: snapshot.appElements[win.pid],
+                            targetFrame: Rect(origin: nextOrigin, size: currentSize),
+                            previousFrame: Rect(origin: currentOrigin, size: currentSize),
+                            isPriorityForeground: false,
+                            slotKey: spec.slotIndex
+                        )
+                    )
+                }
+            }
+        }
+
+        if !updates.isEmpty {
+            observer.suppressSelfMutations(duration: 0.35)
+            liveFramePusher.push(updates: updates)
+        }
+
+        session.pendingSplitWeights = newWeights
+
+        let updatedDividers = SplitResizer.computeDividers(
+            workspace: previewWS,
+            tileFrames: previewResult.tileFrames,
+            bounds: session.display.visibleFrame,
+            config: config
+        )
+        if let matched = updatedDividers.first(where: { $0.id == session.divider.id }) {
+            session.lastDividerAppKitRect = axRectToAppKitRect(matched.hitRectAX, primaryHeight: session.primaryHeight)
+        }
+
+        dividerDragSession = session
+        return session.lastDividerAppKitRect
+    }
+
+    public func finishDividerDrag(at pointAX: Point) {
+        guard let session = dividerDragSession else { return }
+        dividerDragSession = nil
+        isDragging = false
+        isDividerDragging = false
+        observer.isInteractionPaused = false
+
+        let config = preferences.preferences.tilingConfig
+        let padding = max(0, config.outerPadding)
+        let inner = session.display.visibleFrame.insetBy(dx: padding, dy: padding)
+        let axisPos = (session.divider.axis == .vertical) ? pointAX.x : pointAX.y
+
+        let finalWeights = SplitResizer.applyDividerDrag(
+            divider: session.divider,
+            workspace: session.initialWorkspace,
+            initialTileFrames: session.initialTileFrames,
+            axisPosition: axisPos,
+            innerBounds: inner,
+            gap: max(0, config.windowGap)
+        ) ?? session.pendingSplitWeights ?? session.initialWorkspace.splitWeights
+
+        let effectiveLookup = effectiveWindowLookupForLiveDrag(config: config)
+        preferences.setSplitWeights(finalWeights, for: session.display.id)
+        workspaceState.setSplitWeights(finalWeights, for: session.display.id)
+
+        var finalWS = session.initialWorkspace
+        finalWS.splitWeights = finalWeights
+        let finalResult = LayoutEngine.computeWorkspaceLayout(
+            workspace: finalWS,
+            windowLookup: effectiveLookup,
+            bounds: session.display.visibleFrame,
+            config: config
+        )
+
+        let finalUpdates = buildFinalRestoreUpdates(
+            frames: finalResult.frames,
+            workspace: finalWS,
+            tuckedWindowIDs: session.tuckedWindowIDs,
+            activelyTuckedWindowIDs: session.activelyTuckedWindowIDs,
+            lastSentFrames: session.lastSentFrames,
+            initialFrames: session.initialFrames,
+            snapshot: lastSnapshot
+        )
+        let raiseTargets = buildRaiseTargetsForTuckedSlots(
+            workspace: finalWS,
+            tuckedWindowIDs: session.tuckedWindowIDs,
+            snapshot: lastSnapshot
+        )
+
+        observer.suppressSelfMutations(duration: 0.45)
+        let completed = liveFramePusher.finishSession(
+            finalUpdates: finalUpdates,
+            raiseAfterRestore: raiseTargets,
+            timeout: 0.30
+        )
+        commitPostDragLayoutAndScheduleReconcile(
+            displayID: session.display.id,
+            result: finalResult,
+            slowAppTimedOut: !completed
+        )
+    }
+
+    public func cancelDividerDrag() {
+        guard let session = dividerDragSession else { return }
+        dividerDragSession = nil
+        isDragging = false
+        isDividerDragging = false
+        observer.isInteractionPaused = false
+        restoreDividerDragSession(session, scheduleReconcile: true)
+    }
+
+    /// Cleanly aborts any in-flight divider, native edge-resize/move, or stacked-card drag so
+    /// state transitions (pause, overview, hotkeys, stop) never leave `observer.isInteractionPaused`,
+    /// tucked background windows, or suppressed `AXEnhancedUserInterface` behind.
+    private func abortActiveDragSessions(scheduleReconcile: Bool) {
+        let activeDividerSession = dividerDragSession
+        let activeDragSession = dragSession
+        let hadCardDrag = cardDragSession != nil
+
+        dividerDragSession = nil
+        dragSession = nil
+        cardDragSession = nil
+        dropHighlight = nil
+        isDragging = false
+        isDividerDragging = false
+        isCardDragging = false
+
+        if activeDividerSession != nil || activeDragSession != nil || hadCardDrag {
+            observer.isInteractionPaused = false
+        }
+
+        if let session = activeDividerSession {
+            restoreDividerDragSession(session, scheduleReconcile: scheduleReconcile)
+            return
+        }
+
+        if let session = activeDragSession {
+            restoreNativeDragSession(session, scheduleReconcile: scheduleReconcile)
+        }
+    }
+
+    private func restoreDividerDragSession(_ session: DividerDragSession, scheduleReconcile: Bool) {
+        let config = preferences.preferences.tilingConfig
+        let originalResult = LayoutEngine.computeWorkspaceLayout(
+            workspace: session.initialWorkspace,
+            windowLookup: lastWindowLookup,
+            bounds: session.display.visibleFrame,
+            config: config
+        )
+        let restoreUpdates = buildFinalRestoreUpdates(
+            frames: originalResult.frames,
+            workspace: session.initialWorkspace,
+            tuckedWindowIDs: session.tuckedWindowIDs,
+            activelyTuckedWindowIDs: session.activelyTuckedWindowIDs,
+            lastSentFrames: session.lastSentFrames,
+            initialFrames: session.initialFrames,
+            snapshot: lastSnapshot
+        )
+        let raiseTargets = buildRaiseTargetsForTuckedSlots(
+            workspace: session.initialWorkspace,
+            tuckedWindowIDs: session.tuckedWindowIDs,
+            snapshot: lastSnapshot
+        )
+
+        observer.suppressSelfMutations(duration: 0.45)
+        let completed = liveFramePusher.finishSession(
+            finalUpdates: restoreUpdates,
+            raiseAfterRestore: raiseTargets,
+            timeout: 0.30
+        )
+        commitPostDragLayoutAndScheduleReconcile(
+            displayID: session.display.id,
+            result: originalResult,
+            slowAppTimedOut: !completed,
+            refreshOverlays: scheduleReconcile,
+            scheduleReconcile: scheduleReconcile
+        )
+    }
+
+    private func restoreNativeDragSession(_ session: DragSession, scheduleReconcile: Bool) {
+        guard session.kind == .resizing else { return }
+
+        if let snapshot = lastSnapshot,
+           let display = snapshot.displays.first(where: { $0.id == session.displayID })
+        {
+            let ws = workspaceState.workspace(for: session.displayID)
+            let config = preferences.preferences.tilingConfig
+            let originalResult = LayoutEngine.computeWorkspaceLayout(
+                workspace: ws,
+                windowLookup: lastWindowLookup,
+                bounds: display.visibleFrame,
+                config: config
+            )
+            let restoreUpdates = buildFinalRestoreUpdates(
+                frames: originalResult.frames,
+                workspace: ws,
+                tuckedWindowIDs: session.tuckedWindowIDs,
+                activelyTuckedWindowIDs: session.activelyTuckedWindowIDs,
+                lastSentFrames: session.lastPreviewedFrames,
+                initialFrames: session.initialFrames,
+                excludeWindowIDs: [session.windowID],
+                snapshot: snapshot
+            )
+            let raiseTargets = buildRaiseTargetsForTuckedSlots(
+                workspace: ws,
+                tuckedWindowIDs: session.tuckedWindowIDs,
+                snapshot: snapshot
+            )
+            observer.suppressSelfMutations(duration: 0.45)
+            let completed = liveFramePusher.finishSession(
+                finalUpdates: restoreUpdates,
+                raiseAfterRestore: raiseTargets,
+                timeout: 0.30
+            )
+            commitPostDragLayoutAndScheduleReconcile(
+                displayID: session.displayID,
+                result: originalResult,
+                slowAppTimedOut: !completed,
+                refreshOverlays: scheduleReconcile,
+                scheduleReconcile: scheduleReconcile
+            )
+        } else {
+            liveFramePusher.endSessionAndWait()
+        }
+    }
+
     // MARK: - Mouse Drag & Edge Resize State Machine
 
     private func handleMouseDown(at pointAX: Point) {
+        guard dividerDragSession == nil, cardDragSession == nil else { return }
+
         settleRecheckTask?.cancel()
-        if dragSession != nil {
-            liveFramePusher.endSessionAndWait()
-        }
-        dragSession = nil
-        dropHighlight = nil
+        settleRecheckTask = nil
+        abortActiveDragSessions(scheduleReconcile: false)
 
         guard permissionManager.isTrusted, !preferences.preferences.isPaused else { return }
 
-        let snapshot = enumerator.captureSnapshot(knownMinSizes: preferences.minSizeCache)
-        lastSnapshot = snapshot
-        lastWindowLookup = Dictionary(uniqueKeysWithValues: snapshot.windows.map { ($0.id, $0) })
+        // Avoid expensive full-system CGWindowList + AX enumeration on every mouse click.
+        let snapshot: WindowSnapshot
+        if let cached = lastSnapshot {
+            snapshot = cached
+        } else {
+            let fresh = enumerator.captureSnapshot(knownMinSizes: preferences.minSizeCache)
+            lastSnapshot = fresh
+            lastWindowLookup = Dictionary(uniqueKeysWithValues: fresh.windows.map { ($0.id, $0) })
+            snapshot = fresh
+        }
 
         for window in snapshot.windows {
             guard !window.isMinimized,
@@ -1422,7 +1910,7 @@ public final class TilingController {
             else {
                 continue
             }
-            let hitRect = window.frame.insetBy(dx: -5, dy: -5)
+            let hitRect = window.frame.insetBy(dx: -6, dy: -6)
             guard hitRect.contains(pointAX) else { continue }
 
             // Floating-rule, temporary-floating, and non-tileable windows move freely without drop highlights.
@@ -1436,6 +1924,7 @@ public final class TilingController {
 
             let slotIdx: Int?
             let isOverflowFloat: Bool
+            var targetWindow = window
             if preferences.isDisplayEnabled(window.displayID) {
                 let ws = workspaceState.workspace(for: window.displayID)
                 if ws.floatingOverflowIDs.contains(window.id) {
@@ -1448,6 +1937,16 @@ public final class TilingController {
                     if ws.zoomedWindowID == window.id {
                         return
                     }
+                    // When multiple windows share the exact same stacked tile, prefer the active foreground window.
+                    if ws.tiles.indices.contains(resolvedSlot) {
+                        let activeID = ws.tiles[resolvedSlot].activeWindowID
+                        if activeID != window.id,
+                           let activeWin = lastWindowLookup[activeID],
+                           activeWin.frame.insetBy(dx: -6, dy: -6).contains(pointAX)
+                        {
+                            targetWindow = activeWin
+                        }
+                    }
                     slotIdx = resolvedSlot
                     isOverflowFloat = false
                 }
@@ -1456,15 +1955,26 @@ public final class TilingController {
                 isOverflowFloat = false
             }
 
-            let resizeEdge = (slotIdx != nil) && Self.isPointOnResizeEdge(pointAX, frame: window.frame)
+            // Verify only the hit window's live AX frame (2 fast IPCs instead of full-system enumeration).
+            let liveFrame: Rect = {
+                if let axEl = snapshot.elements[targetWindow.id],
+                   let queried = accessibilityClient.frame(of: axEl)
+                {
+                    return queried
+                }
+                return targetWindow.frame
+            }()
+            guard liveFrame.insetBy(dx: -6, dy: -6).contains(pointAX) else { continue }
+
+            let resizeEdge = (slotIdx != nil) && Self.isPointOnResizeEdge(pointAX, frame: liveFrame)
             observer.isInteractionPaused = true
             dragSession = DragSession(
-                windowID: window.id,
-                displayID: window.displayID,
+                windowID: targetWindow.id,
+                displayID: targetWindow.displayID,
                 slotIndex: slotIdx,
                 isResizeEdgeHit: resizeEdge,
                 isOverflowFloat: isOverflowFloat,
-                initialFrame: window.frame,
+                initialFrame: liveFrame,
                 kind: .undecided,
                 lastSampleTime: .distantPast,
                 pendingDropTarget: nil,
@@ -1478,15 +1988,25 @@ public final class TilingController {
         let nearLeft = abs(point.x - frame.minX) <= 10.0
         let nearRight = abs(point.x - frame.maxX) <= 10.0
         let nearBottom = abs(point.y - frame.maxY) <= 10.0
-        let nearTop = abs(point.y - frame.minY) <= 6.0
+        let nearTop = abs(point.y - frame.minY) <= 8.0
         return nearLeft || nearRight || nearBottom || nearTop
     }
 
     private func handleMouseDragged(at pointAX: Point, modifiers: NSEvent.ModifierFlags) {
-        guard var session = dragSession else { return }
+        guard dividerDragSession == nil, var session = dragSession else { return }
+
+        // Only throttle move-drag hit-testing; live edge resizing runs with 0ms drop-free pacing
+        // because LiveFramePusher already coalesces latest frames per PID off-main-thread.
         let now = Date()
-        let minInterval: TimeInterval = (session.kind == .resizing) ? 0.008 : 0.020
-        guard now.timeIntervalSince(session.lastSampleTime) >= minInterval else { return }
+        let minInterval: TimeInterval = {
+            if session.kind == .resizing || (session.kind == .undecided && session.isResizeEdgeHit) {
+                return 0.0
+            }
+            return 0.016
+        }()
+        if minInterval > 0 {
+            guard now.timeIntervalSince(session.lastSampleTime) >= minInterval else { return }
+        }
         session.lastSampleTime = now
 
         guard let snapshot = lastSnapshot else {
@@ -1495,19 +2015,18 @@ public final class TilingController {
         }
 
         if session.kind == .undecided {
-            guard let axEl = snapshot.elements[session.windowID],
-                  let currentFrame = accessibilityClient.frame(of: axEl)
-            else {
+            guard let resolved = detectDraggedWindowFrame(session: &session, snapshot: snapshot) else {
                 dragSession = session
                 return
             }
+            let currentFrame = resolved
 
-            let sizeChanged = abs(currentFrame.width - session.initialFrame.width) > 1.5
-                || abs(currentFrame.height - session.initialFrame.height) > 1.5
+            let sizeChanged = abs(currentFrame.width - session.initialFrame.width) > 1.0
+                || abs(currentFrame.height - session.initialFrame.height) > 1.0
             let posMoved = abs(currentFrame.x - session.initialFrame.x) > 10.0
                 || abs(currentFrame.y - session.initialFrame.y) > 10.0
 
-            if session.isResizeEdgeHit && sizeChanged && session.slotIndex != nil {
+            if session.isResizeEdgeHit && sizeChanged, let slotIndex = session.slotIndex {
                 let edges = SplitResizer.detectResizedEdges(
                     oldFrame: session.initialFrame,
                     newFrame: currentFrame,
@@ -1520,6 +2039,36 @@ public final class TilingController {
                     session.resizeAnchorFrame = currentFrame
                     isDragging = true
                     liveFramePusher.beginSession()
+
+                    // Pre-tuck hidden stacked background siblings on affected slots.
+                    if let display = snapshot.displays.first(where: { $0.id == session.displayID }),
+                       let prevResult = lastResultsByDisplay[session.displayID]
+                    {
+                        let ws = workspaceState.workspace(for: session.displayID)
+                        let config = preferences.preferences.tilingConfig
+                        session.initialFrames = prevResult.frames
+                        let tuckSpecs = SplitResizer.computeBackgroundTuckSpecsForEdgeResize(
+                            workspace: ws,
+                            initialTileFrames: prevResult.tileFrames,
+                            resizedSlotIndex: slotIndex,
+                            edges: edges,
+                            windowLookup: lastWindowLookup,
+                            bounds: display.visibleFrame,
+                            config: config,
+                            excludingWindowIDs: [session.windowID]
+                        )
+                        let activeTuckSpecs = tuckSpecs.filter { !$0.alreadyParked }
+                        let tuckUpdates = buildLiveTuckUpdates(from: activeTuckSpecs, snapshot: snapshot)
+                        session.tuckedWindowIDs = Set(tuckSpecs.map(\.windowID))
+                        session.activelyTuckedWindowIDs = Set(tuckUpdates.map(\.windowID))
+                        for spec in tuckSpecs where spec.requiresDynamicPositioning {
+                            session.dynamicTuckSpecsByWindow[spec.windowID] = spec
+                        }
+                        if !tuckUpdates.isEmpty {
+                            observer.suppressSelfMutations(duration: 0.45)
+                            liveFramePusher.pushTucks(tuckUpdates)
+                        }
+                    }
                 }
             } else if posMoved {
                 session.kind = .moving
@@ -1577,32 +2126,117 @@ public final class TilingController {
         dragSession = session
     }
 
+    /// Reads the live AX frame of `session.windowID`, falling back to stacked siblings in the same slot
+    /// if a same-PID stacked sibling was actually grabbed by the user.
+    private func detectDraggedWindowFrame(session: inout DragSession, snapshot: WindowSnapshot) -> Rect? {
+        if let axEl = snapshot.elements[session.windowID],
+           let currentFrame = accessibilityClient.frame(of: axEl)
+        {
+            let changed = abs(currentFrame.width - session.initialFrame.width) > 1.0
+                || abs(currentFrame.height - session.initialFrame.height) > 1.0
+                || abs(currentFrame.x - session.initialFrame.x) > 10.0
+                || abs(currentFrame.y - session.initialFrame.y) > 10.0
+            if changed {
+                return currentFrame
+            }
+
+            if let slotIndex = session.slotIndex {
+                let ws = workspaceState.workspace(for: session.displayID)
+                if ws.tiles.indices.contains(slotIndex), ws.tiles[slotIndex].windowIDs.count > 1 {
+                    for siblingID in ws.tiles[slotIndex].windowIDs where siblingID != session.windowID {
+                        guard let sibAX = snapshot.elements[siblingID],
+                              let sibFrame = accessibilityClient.frame(of: sibAX),
+                              let sibWin = lastWindowLookup[siblingID]
+                        else { continue }
+                        let sibChanged = abs(sibFrame.width - sibWin.frame.width) > 1.0
+                            || abs(sibFrame.height - sibWin.frame.height) > 1.0
+                            || abs(sibFrame.x - sibWin.frame.x) > 10.0
+                            || abs(sibFrame.y - sibWin.frame.y) > 10.0
+                        if sibChanged {
+                            session.windowID = siblingID
+                            session.initialFrame = sibWin.frame
+                            return sibFrame
+                        }
+                    }
+                }
+            }
+            return currentFrame
+        }
+        return nil
+    }
+
     private func handleMouseUp(at pointAX: Point, modifiers: NSEvent.ModifierFlags) {
+        guard dividerDragSession == nil, cardDragSession == nil, let session = dragSession else { return }
+
         observer.isInteractionPaused = false
-        let finishedSession = dragSession
         dragSession = nil
         isDragging = false
         dropHighlight = nil
 
-        guard let session = finishedSession else { return }
-
         switch session.kind {
         case .resizing:
-            liveFramePusher.endSessionAndWait()
-            if let snapshot = lastSnapshot,
-               let axEl = snapshot.elements[session.windowID],
-               let finalFrame = accessibilityClient.frame(of: axEl),
-               let finalWeights = computeFinalSplitWeights(
-                   session: session,
-                   finalFrame: finalFrame,
-                   snapshot: snapshot
-               ) ?? session.pendingSplitWeights
-            {
+            let resolvedWeights: SplitWeights? = {
+                if let snapshot = lastSnapshot,
+                   let axEl = snapshot.elements[session.windowID],
+                   let finalFrame = accessibilityClient.frame(of: axEl),
+                   let finalWeights = computeFinalSplitWeights(
+                       session: session,
+                       finalFrame: finalFrame,
+                       snapshot: snapshot
+                   ) ?? session.pendingSplitWeights
+                {
+                    return finalWeights
+                }
+                return session.pendingSplitWeights
+            }()
+
+            if let finalWeights = resolvedWeights {
+                let effectiveLookup = effectiveWindowLookupForLiveDrag(config: preferences.preferences.tilingConfig)
                 preferences.setSplitWeights(finalWeights, for: session.displayID)
                 workspaceState.setSplitWeights(finalWeights, for: session.displayID)
-            } else if let pending = session.pendingSplitWeights {
-                preferences.setSplitWeights(pending, for: session.displayID)
-                workspaceState.setSplitWeights(pending, for: session.displayID)
+
+                if let snapshot = lastSnapshot,
+                   let display = snapshot.displays.first(where: { $0.id == session.displayID })
+                {
+                    let ws = workspaceState.workspace(for: session.displayID)
+                    let finalResult = LayoutEngine.computeWorkspaceLayout(
+                        workspace: ws,
+                        windowLookup: effectiveLookup,
+                        bounds: display.visibleFrame,
+                        config: preferences.preferences.tilingConfig
+                    )
+                    let finalUpdates = buildFinalRestoreUpdates(
+                        frames: finalResult.frames,
+                        workspace: ws,
+                        tuckedWindowIDs: session.tuckedWindowIDs,
+                        activelyTuckedWindowIDs: session.activelyTuckedWindowIDs,
+                        lastSentFrames: session.lastPreviewedFrames,
+                        initialFrames: session.initialFrames,
+                        forceIncludeWindowIDs: [session.windowID],
+                        snapshot: snapshot
+                    )
+                    let raiseTargets = buildRaiseTargetsForTuckedSlots(
+                        workspace: ws,
+                        tuckedWindowIDs: session.tuckedWindowIDs,
+                        snapshot: snapshot
+                    )
+                    observer.suppressSelfMutations(duration: 0.45)
+                    let completed = liveFramePusher.finishSession(
+                        finalUpdates: finalUpdates,
+                        raiseAfterRestore: raiseTargets,
+                        timeout: 0.30
+                    )
+                    commitPostDragLayoutAndScheduleReconcile(
+                        displayID: session.displayID,
+                        result: finalResult,
+                        slowAppTimedOut: !completed
+                    )
+                    return
+                } else {
+                    liveFramePusher.endSessionAndWait()
+                }
+            } else {
+                liveFramePusher.endSessionAndWait()
             }
             retileAll()
 
@@ -1639,7 +2273,7 @@ public final class TilingController {
                 let displayID = target.displayID
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(160))
-                    guard let self, self.dragSession == nil, self.cardDragSession == nil else { return }
+                    guard let self, self.dragSession == nil, self.dividerDragSession == nil, self.cardDragSession == nil else { return }
                     let freshSnapshot = self.enumerator.captureSnapshot(knownMinSizes: self.preferences.minSizeCache)
                     if freshSnapshot.allLiveWindowIDs.contains(winID) {
                         self.workspaceState.stackWindow(winID, ontoTile: targetSlot, on: displayID)
@@ -1665,7 +2299,7 @@ public final class TilingController {
     }
 
     private func handleFlagsChanged(_ modifiers: NSEvent.ModifierFlags) {
-        let (_, primaryHeight) = DisplayGeometry.currentDisplays()
+        let primaryHeight = DisplayGeometry.primaryDisplayHeight()
         let appKitLoc = NSEvent.mouseLocation
         let pointAX = Point(
             x: Double(appKitLoc.x),
@@ -1694,7 +2328,7 @@ public final class TilingController {
     private func applyDropHighlight(_ target: DropTarget?, primaryHeight: Double) {
         let nextState: DropHighlightState? = {
             guard let target else { return nil }
-            let referenceHeight = primaryHeight > 0 ? primaryHeight : DisplayGeometry.currentDisplays().primaryHeight
+            let referenceHeight = primaryHeight > 0 ? primaryHeight : DisplayGeometry.primaryDisplayHeight()
             let appKitRect = DisplayGeometry.axToAppKit(target.axRect, primaryHeight: referenceHeight)
             return DropHighlightState(
                 frameAppKit: Rect(
@@ -1710,6 +2344,178 @@ public final class TilingController {
         if dropHighlight != nextState {
             dropHighlight = nextState
         }
+    }
+
+    private func buildLiveTuckUpdates(
+        from specs: [BackgroundTuckSpec],
+        snapshot: WindowSnapshot
+    ) -> [LiveTuckUpdate] {
+        specs.compactMap { spec in
+            guard let axEl = snapshot.elements[spec.windowID],
+                  let win = lastWindowLookup[spec.windowID]
+            else {
+                return nil
+            }
+            return LiveTuckUpdate(
+                windowID: spec.windowID,
+                pid: win.pid,
+                element: axEl,
+                appElement: snapshot.appElements[win.pid],
+                safeOrigin: spec.safeOrigin,
+                targetSize: spec.targetSize,
+                slotBounds: spec.slotBounds,
+                anchorRight: spec.anchorRight,
+                anchorBottom: spec.anchorBottom,
+                slotKey: spec.slotIndex
+            )
+        }
+    }
+
+    private func buildFinalRestoreUpdates(
+        frames: [WindowID: Rect],
+        workspace: DisplayWorkspace,
+        tuckedWindowIDs: Set<WindowID>,
+        activelyTuckedWindowIDs: Set<WindowID>,
+        lastSentFrames: [WindowID: Rect],
+        initialFrames: [WindowID: Rect],
+        forceIncludeWindowIDs: Set<WindowID> = [],
+        excludeWindowIDs: Set<WindowID> = [],
+        snapshot: WindowSnapshot?
+    ) -> [LiveFrameUpdate] {
+        guard let snapshot else { return [] }
+        let activeWindowIDs = Set(workspace.tiles.map(\.activeWindowID))
+        var updates: [LiveFrameUpdate] = []
+        updates.reserveCapacity(frames.count)
+
+        for (winID, targetRect) in frames {
+            guard !excludeWindowIDs.contains(winID),
+                  let axEl = snapshot.elements[winID],
+                  let win = lastWindowLookup[winID]
+            else {
+                continue
+            }
+            let isTucked = tuckedWindowIDs.contains(winID)
+            let wasActivelyTucked = activelyTuckedWindowIDs.contains(winID)
+            let baseline = lastSentFrames[winID] ?? initialFrames[winID] ?? win.frame
+            let needsRestore = wasActivelyTucked
+                || (isTucked && !baseline.approximatelyEquals(targetRect, tolerance: 0.8))
+                || forceIncludeWindowIDs.contains(winID)
+                || lastSentFrames[winID] != nil
+                || !baseline.approximatelyEquals(targetRect, tolerance: 0.8)
+            guard needsRestore else { continue }
+
+            updates.append(
+                LiveFrameUpdate(
+                    windowID: winID,
+                    pid: win.pid,
+                    element: axEl,
+                    appElement: snapshot.appElements[win.pid],
+                    targetFrame: targetRect,
+                    previousFrame: baseline,
+                    isPriorityForeground: activeWindowIDs.contains(winID),
+                    isTuckRestore: isTucked
+                )
+            )
+        }
+        return updates
+    }
+
+    private func buildRaiseTargetsForTuckedSlots(
+        workspace: DisplayWorkspace,
+        tuckedWindowIDs: Set<WindowID>,
+        snapshot: WindowSnapshot?
+    ) -> [LiveRaiseTarget] {
+        guard !tuckedWindowIDs.isEmpty, let snapshot else { return [] }
+        var targets: [LiveRaiseTarget] = []
+        for slot in workspace.tiles where slot.count > 1 {
+            guard slot.windowIDs.contains(where: { tuckedWindowIDs.contains($0) }) else { continue }
+            let activeID = slot.activeWindowID
+            guard let axEl = snapshot.elements[activeID],
+                  let win = lastWindowLookup[activeID]
+            else {
+                continue
+            }
+            targets.append(LiveRaiseTarget(windowID: activeID, pid: win.pid, element: axEl))
+        }
+        return targets
+    }
+
+    private func effectiveWindowLookupForLiveDrag(config: TilingConfig) -> [WindowID: ManagedWindow] {
+        guard config.respectMinimumSizes else { return lastWindowLookup }
+        let observed = liveFramePusher.observedTuckedMinSizes()
+        guard !observed.isEmpty else { return lastWindowLookup }
+
+        var merged = lastWindowLookup
+        for (winID, minSize) in observed {
+            guard var win = merged[winID] else { continue }
+            let existing = win.knownMinSize ?? .zero
+            win.knownMinSize = Size(
+                width: max(existing.width, minSize.width),
+                height: max(existing.height, minSize.height)
+            )
+            merged[winID] = win
+        }
+        return merged
+    }
+
+    private func commitPostDragLayoutAndScheduleReconcile(
+        displayID: DisplayID,
+        result: LayoutResult,
+        slowAppTimedOut: Bool,
+        refreshOverlays: Bool = true,
+        scheduleReconcile: Bool = true
+    ) {
+        lastResultsByDisplay[displayID] = result
+        for (winID, frame) in result.frames {
+            lastWindowLookup[winID]?.frame = frame
+        }
+        if var snapshot = lastSnapshot {
+            for idx in snapshot.windows.indices {
+                if let updated = result.frames[snapshot.windows[idx].id] {
+                    snapshot.windows[idx].frame = updated
+                }
+            }
+            lastSnapshot = snapshot
+            if refreshOverlays {
+                updateBorderTarget(from: snapshot, appliedFrames: result.frames)
+            }
+        }
+
+        // Deferred settle retile avoids blocking mouseUp (and avoids racing with slow apps) while still
+        // learning any bounce-back min-sizes and verifying exact final frames once WindowServer settles.
+        settleRecheckTask?.cancel()
+        settleRecheckTask = nil
+        guard scheduleReconcile else { return }
+
+        let delayMs = slowAppTimedOut ? 260 : 140
+        settleRecheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isScreenLocked,
+                  self.dragSession == nil,
+                  self.dividerDragSession == nil,
+                  self.cardDragSession == nil
+            else {
+                return
+            }
+            self.retileAll()
+        }
+    }
+
+    private func resolvePrimaryHeight(fallback: Double) -> Double {
+        let live = DisplayGeometry.primaryDisplayHeight()
+        return live > 0 ? live : fallback
+    }
+
+    private func axRectToAppKitRect(_ axRect: Rect, primaryHeight: Double) -> Rect {
+        let cg = DisplayGeometry.axToAppKit(axRect, primaryHeight: primaryHeight)
+        return Rect(
+            x: Double(cg.origin.x),
+            y: Double(cg.origin.y),
+            width: Double(cg.size.width),
+            height: Double(cg.size.height)
+        )
     }
 
     private func computeFinalSplitWeights(
@@ -1771,28 +2577,43 @@ public final class TilingController {
             return nil
         }
 
+        let effectiveLookup = effectiveWindowLookupForLiveDrag(config: config)
+        let hasObservedMinSizes = config.respectMinimumSizes && !liveFramePusher.observedTuckedMinSizes().isEmpty
+        if newWeights == session.pendingSplitWeights && !hasObservedMinSizes {
+            return newWeights
+        }
+
         var previewWS = ws
         previewWS.splitWeights = newWeights
         let previewResult = LayoutEngine.computeWorkspaceLayout(
             workspace: previewWS,
-            windowLookup: lastWindowLookup,
+            windowLookup: effectiveLookup,
             bounds: display.visibleFrame,
             config: config
         )
 
+        var slotIndexByWindow: [WindowID: Int] = [:]
+        for (idx, slot) in ws.tiles.enumerated() {
+            for winID in slot.windowIDs {
+                slotIndexByWindow[winID] = idx
+            }
+        }
+
         let activeWindowIDs = Set(ws.tiles.map(\.activeWindowID))
         var updates: [LiveFrameUpdate] = []
-        updates.reserveCapacity(previewResult.frames.count)
+        updates.reserveCapacity(ws.tiles.count + session.dynamicTuckSpecsByWindow.count)
 
-        // Push ALL affected windows (neighbor tiles AND background stacked siblings) concurrently by PID.
-        for (winID, targetRect) in previewResult.frames where winID != session.windowID {
+        // Push active foreground neighbors (skipping already-tucked hidden background siblings).
+        for (winID, targetRect) in previewResult.frames
+        where winID != session.windowID && !session.tuckedWindowIDs.contains(winID)
+        {
             guard let axEl = snapshot.elements[winID],
                   let win = lastWindowLookup[winID]
             else {
                 continue
             }
-            let prevRect = session.lastPreviewedFrames[winID] ?? win.frame
-            guard !prevRect.approximatelyEquals(targetRect, tolerance: 0.8) else {
+            let prevRect = session.lastPreviewedFrames[winID] ?? session.initialFrames[winID] ?? win.frame
+            guard !prevRect.approximatelyEquals(targetRect, tolerance: 0.5) else {
                 continue
             }
             session.lastPreviewedFrames[winID] = targetRect
@@ -1803,14 +2624,49 @@ public final class TilingController {
                     element: axEl,
                     appElement: snapshot.appElements[win.pid],
                     targetFrame: targetRect,
-                    previousFrame: prevRect,
-                    isPriorityForeground: activeWindowIDs.contains(winID)
+                    previousFrame: win.frame,
+                    isPriorityForeground: activeWindowIDs.contains(winID),
+                    slotKey: slotIndexByWindow[winID]
                 )
             )
         }
 
+        if !session.dynamicTuckSpecsByWindow.isEmpty {
+            let actualTucked = liveFramePusher.actualTuckedFrames()
+            for (winID, spec) in session.dynamicTuckSpecsByWindow {
+                guard previewResult.tileFrames.indices.contains(spec.slotIndex),
+                      let axEl = snapshot.elements[winID],
+                      let win = lastWindowLookup[winID]
+                else {
+                    continue
+                }
+                let liveTile = previewResult.tileFrames[spec.slotIndex]
+                let currentSize = actualTucked[winID]?.size ?? spec.targetSize
+                let currentOrigin = session.dynamicTuckOrigins[winID] ?? actualTucked[winID]?.origin ?? spec.safeOrigin
+                if let nextOrigin = SplitResizer.clampedTuckOrigin(
+                    currentOrigin: currentOrigin,
+                    tuckedSize: currentSize,
+                    within: liveTile
+                ) {
+                    session.dynamicTuckOrigins[winID] = nextOrigin
+                    updates.append(
+                        LiveFrameUpdate(
+                            windowID: winID,
+                            pid: win.pid,
+                            element: axEl,
+                            appElement: snapshot.appElements[win.pid],
+                            targetFrame: Rect(origin: nextOrigin, size: currentSize),
+                            previousFrame: Rect(origin: currentOrigin, size: currentSize),
+                            isPriorityForeground: false,
+                            slotKey: spec.slotIndex
+                        )
+                    )
+                }
+            }
+        }
+
         if !updates.isEmpty {
-            observer.suppressSelfMutations(duration: 0.25)
+            observer.suppressSelfMutations(duration: 0.35)
             liveFramePusher.push(updates: updates)
         }
 
@@ -2344,7 +3200,7 @@ public final class TilingController {
         if needsTitleGraceRecheck {
             titleGraceTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled, let self, !self.isScreenLocked, self.dragSession == nil else { return }
+                guard !Task.isCancelled, let self, !self.isScreenLocked, self.dragSession == nil, self.dividerDragSession == nil else { return }
                 self.retileAll()
             }
         }
@@ -2427,7 +3283,7 @@ public final class TilingController {
         settleRecheckTask?.cancel()
         settleRecheckTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
-            guard !Task.isCancelled, let self, self.dragSession == nil else { return }
+            guard !Task.isCancelled, let self, self.dragSession == nil, self.dividerDragSession == nil else { return }
             self.refreshFocusAndBorder()
         }
     }
@@ -2438,11 +3294,13 @@ public final class TilingController {
             focusedStackBadge = nil
             focusedStackWindows = []
             stackedTileOverlays = []
+            dividerOverlays = []
             isFocusedWindowZoomed = false
             return
         }
 
         updateStackedTileOverlays(from: snapshot, appliedFrames: appliedFrames)
+        updateDividerOverlays(from: snapshot)
 
         guard preferences.preferences.borderEnabled,
               !preferences.preferences.isPaused,
@@ -2497,15 +3355,97 @@ public final class TilingController {
         let axRect = appliedFrames[focused.id]
             ?? enumerator.liveFrame(of: focused.id, in: snapshot)
             ?? focused.frame
-        let (_, livePrimaryHeight) = DisplayGeometry.currentDisplays()
-        let primaryHeight = livePrimaryHeight > 0 ? livePrimaryHeight : snapshot.primaryHeight
-        let appKitRect = DisplayGeometry.axToAppKit(axRect, primaryHeight: primaryHeight)
-        borderTargetRect = Rect(
-            x: Double(appKitRect.origin.x),
-            y: Double(appKitRect.origin.y),
-            width: Double(appKitRect.size.width),
-            height: Double(appKitRect.size.height)
-        )
+        let primaryHeight = resolvePrimaryHeight(fallback: snapshot.primaryHeight)
+        borderTargetRect = axRectToAppKitRect(axRect, primaryHeight: primaryHeight)
+    }
+
+    private func updateDividerOverlays(from snapshot: WindowSnapshot) {
+        guard permissionManager.isTrusted,
+              !preferences.preferences.isPaused,
+              !isDragging,
+              !isDividerDragging,
+              !isOverviewVisible
+        else {
+            if !isDividerDragging {
+                dividerOverlays = []
+            }
+            return
+        }
+
+        let primaryHeight = resolvePrimaryHeight(fallback: snapshot.primaryHeight)
+        guard primaryHeight > 0 else {
+            dividerOverlays = []
+            return
+        }
+
+        let config = preferences.preferences.tilingConfig
+
+        // Collect visible regular Lattice windows (e.g. Settings/Onboarding) so dividers never block them.
+        let ownOccludingRectsAX: [Rect] = (NSApp?.windows ?? []).compactMap { win in
+            guard win.isVisible, !(win is NSPanel), win.frame.width > 40, win.frame.height > 40 else {
+                return nil
+            }
+            return DisplayGeometry.appKitToAX(win.frame, primaryHeight: primaryHeight)
+        }
+
+        var items: [DividerOverlayItem] = []
+
+        for display in snapshot.displays {
+            guard preferences.isDisplayEnabled(display.id),
+                  layoutMode(for: display.id) != .free,
+                  let result = lastResultsByDisplay[display.id],
+                  result.tileFrames.count >= 2
+            else {
+                continue
+            }
+
+            let ws = workspaceState.workspace(for: display.id)
+            guard ws.zoomedWindowID == nil else { continue }
+
+            let dividers = SplitResizer.computeDividers(
+                workspace: ws,
+                tileFrames: result.tileFrames,
+                bounds: display.visibleFrame,
+                config: config
+            )
+            guard !dividers.isEmpty else { continue }
+
+            // Map each window on this display to its front-to-back z-order index so a floating window
+            // sitting between two adjacent tiled windows (e.g. z=1 between focused tile z=0 and neighbor z=2)
+            // still properly occludes the divider gap instead of letting the divider draw over it.
+            let allTiledIDs = Set(ws.tiles.flatMap(\.windowIDs))
+            var zOrderByWindowID: [WindowID: Int] = [:]
+            var floatingWindowsWithZ: [(zOrder: Int, frame: Rect)] = []
+            for (zIdx, win) in snapshot.windows.enumerated() where win.displayID == display.id && !win.isMinimized {
+                zOrderByWindowID[win.id] = zIdx
+                if !allTiledIDs.contains(win.id) {
+                    floatingWindowsWithZ.append((zIdx, win.frame))
+                }
+            }
+
+            for divider in dividers {
+                let isOccludedByOwn = ownOccludingRectsAX.contains { $0.intersects(divider.hitRectAX) }
+                guard !isOccludedByOwn else { continue }
+
+                let adjacentSlots = divider.leadingSlotIndices + divider.trailingSlotIndices
+                let maxAdjacentZ = adjacentSlots.compactMap { slotIdx -> Int? in
+                    guard ws.tiles.indices.contains(slotIdx) else { return nil }
+                    return zOrderByWindowID[ws.tiles[slotIdx].activeWindowID]
+                }.max() ?? Int.max
+
+                let isOccludedByFloat = floatingWindowsWithZ.contains { entry in
+                    entry.zOrder < maxAdjacentZ && entry.frame.intersects(divider.hitRectAX)
+                }
+                guard !isOccludedByFloat else { continue }
+
+                let appKitRect = axRectToAppKitRect(divider.hitRectAX, primaryHeight: primaryHeight)
+                items.append(DividerOverlayItem(divider: divider, frameAppKit: appKitRect))
+            }
+        }
+
+        if dividerOverlays != items {
+            dividerOverlays = items
+        }
     }
 
     private func updateStackedTileOverlays(from snapshot: WindowSnapshot, appliedFrames: [WindowID: Rect]) {
@@ -2519,8 +3459,7 @@ public final class TilingController {
             return
         }
 
-        let (_, livePrimaryHeight) = DisplayGeometry.currentDisplays()
-        let primaryHeight = livePrimaryHeight > 0 ? livePrimaryHeight : snapshot.primaryHeight
+        let primaryHeight = resolvePrimaryHeight(fallback: snapshot.primaryHeight)
         guard primaryHeight > 0 else {
             stackedTileOverlays = []
             return
@@ -2741,5 +3680,49 @@ public final class TilingController {
             let fragment = rule.titleContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return !fragment.isEmpty
         }
+    }
+
+    // MARK: - Internal Test Hooks
+
+    internal var isInteractionPausedForTesting: Bool {
+        observer.isInteractionPaused
+    }
+
+    internal var hasActiveDividerDragForTesting: Bool {
+        dividerDragSession != nil
+    }
+
+    internal var hasActiveCardDragForTesting: Bool {
+        cardDragSession != nil
+    }
+
+    internal var hasPendingSettleRecheckForTesting: Bool {
+        settleRecheckTask != nil
+    }
+
+    internal func seedTestState(
+        snapshot: WindowSnapshot,
+        workspace: DisplayWorkspace,
+        layoutResult: LayoutResult,
+        focusedWindow: ManagedWindow? = nil
+    ) {
+        lastSnapshot = snapshot
+        lastWindowLookup = Dictionary(uniqueKeysWithValues: snapshot.windows.map { ($0.id, $0) })
+        displays = snapshot.displays
+        activeDisplayID = workspace.displayID
+        self.focusedWindow = focusedWindow
+        workspaceState.setLayout(workspace.layoutMode, for: workspace.displayID)
+        workspaceState.setMaxTiles(workspace.maxTiles, for: workspace.displayID)
+        workspaceState.setSplitWeights(workspace.splitWeights, for: workspace.displayID)
+        workspaceState.applySetupSlots(workspace.tiles, for: workspace.displayID)
+        lastResultsByDisplay[workspace.displayID] = layoutResult
+    }
+
+    internal func dispatchHotKeyForTesting(_ action: HotKeyAction) {
+        handleHotKey(action)
+    }
+
+    internal func dispatchSystemEventForTesting(_ event: SystemEvent) {
+        handleSystemEvent(event)
     }
 }

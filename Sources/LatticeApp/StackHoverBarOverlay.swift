@@ -6,6 +6,9 @@ import LatticeSystem
 import QuartzCore
 
 private final class UnconstrainedHoverPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
     }
@@ -45,16 +48,32 @@ public final class StackHoverBarController {
     public func update(
         items: [StackedTileOverlayItem],
         visible: Bool,
+        isDragging: Bool = false,
         accentColorHex: String
     ) {
-        if activeDraggingEntryID != nil {
-            // Keep existing panels untouched mid-card-drag.
-            return
-        }
-
+        // Always tear down hover bars and drag ghost if hidden (e.g. pause, overview, screen lock),
+        // even if a card drag was previously active.
         guard visible, !items.isEmpty else {
             hideAll()
             return
+        }
+
+        if activeDraggingEntryID != nil {
+            if isDragging {
+                // Keep existing panels untouched mid-card-drag.
+                return
+            }
+            // The controller aborted the card drag externally while bars remain visible:
+            // hide the floating ghost card and unwind view drag state before reconciling panels.
+            ghostPanel.orderOut(nil)
+            activeDraggingEntryID = nil
+            for (_, entry) in entries {
+                entry.collapseTask?.cancel()
+                entry.collapseTask = nil
+                entry.isExpanded = false
+                entry.view.isExpanded = false
+                entry.view.resetDragState()
+            }
         }
 
         let accent = NSColor(hoverHex: accentColorHex) ?? .systemBlue
@@ -63,6 +82,7 @@ public final class StackHoverBarController {
         for id in Array(entries.keys) where !wantedIDs.contains(id) {
             if let removed = entries.removeValue(forKey: id) {
                 removed.collapseTask?.cancel()
+                removed.view.resetDragState()
                 removed.panel.orderOut(nil)
             }
         }
@@ -94,6 +114,7 @@ public final class StackHoverBarController {
         for (_, entry) in entries {
             entry.collapseTask?.cancel()
             entry.isExpanded = false
+            entry.view.resetDragState()
             entry.panel.orderOut(nil)
         }
         entries.removeAll()
@@ -116,6 +137,8 @@ public final class StackHoverBarController {
         panel.hasShadow = true
         panel.ignoresMouseEvents = false
         panel.hidesOnDeactivate = false
+        panel.isMovable = false
+        panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [
             .transient,
             .canJoinAllSpaces,
@@ -261,7 +284,7 @@ public final class StackHoverBarController {
     }
 
     private static func appKitPointToAX(_ appKitPoint: CGPoint) -> Point {
-        let (_, primaryHeight) = DisplayGeometry.currentDisplays()
+        let primaryHeight = DisplayGeometry.primaryDisplayHeight()
         return Point(
             x: Double(appKitPoint.x),
             y: primaryHeight > 0 ? (primaryHeight - Double(appKitPoint.y)) : Double(appKitPoint.y)
@@ -311,6 +334,22 @@ private final class StackHoverBarView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    func resetDragState() {
+        pressedRowIndex = nil
+        pressedUnstack = false
+        mouseDownAppKitLocation = nil
+        didEnterCardDrag = false
+        hoveredRowIndex = nil
+        hoveredUnstackRowIndex = nil
+        needsDisplay = true
     }
 
     override func updateTrackingAreas() {

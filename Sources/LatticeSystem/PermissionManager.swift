@@ -10,17 +10,19 @@ public final class PermissionManager {
     public private(set) var isTrusted: Bool
     public var onBecameTrusted: (@MainActor () -> Void)?
 
+    private let trustChecker: @MainActor () -> Bool
     private var pollTimer: Timer?
 
-    public init() {
-        self.isTrusted = AXIsProcessTrusted()
+    public init(trustChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() }) {
+        self.trustChecker = trustChecker
+        self.isTrusted = trustChecker()
         if !self.isTrusted {
             startPolling()
         }
     }
 
     public func refresh() {
-        let nowTrusted = AXIsProcessTrusted()
+        let nowTrusted = trustChecker()
         let previous = isTrusted
         isTrusted = nowTrusted
 

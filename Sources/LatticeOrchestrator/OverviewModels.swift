@@ -133,6 +133,18 @@ public struct OverviewDisplaySection: Equatable, Identifiable, Sendable {
     }
 }
 
+/// Interactive internal divider grab handle rendered in the gap between adjacent tiled slots.
+public struct DividerOverlayItem: Equatable, Identifiable, Sendable {
+    public var id: String { divider.id }
+    public var divider: TileDivider
+    public var frameAppKit: Rect
+
+    public init(divider: TileDivider, frameAppKit: Rect) {
+        self.divider = divider
+        self.frameAppKit = frameAppKit
+    }
+}
+
 /// Immutable snapshot driving the built-in Per-Display x Per-Tile Overview Panel.
 public struct OverviewSnapshot: Equatable, Sendable {
     public var displays: [OverviewDisplaySection]

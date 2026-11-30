@@ -38,6 +38,7 @@ public final class WindowEnumerator {
         let pid: Int32
         let frame: Rect
         let zOrder: Int
+        let title: String?
     }
 
     private let accessibility: AccessibilityClient
@@ -83,13 +84,15 @@ public final class WindowEnumerator {
             let appElement = accessibility.applicationElement(pid: pid)
             appElementMap[pid] = appElement
 
-            let axWindows = accessibility.windows(for: appElement)
+            let axWindows = prioritizedAXWindows(for: appElement)
             var usedCGIDs: Set<WindowID> = []
 
             for axWindow in axWindows {
                 guard let axFrame = accessibility.frame(of: axWindow) else { continue }
+                let title = accessibility.stringAttribute(kAXTitleAttribute, on: axWindow) ?? ""
                 guard let matched = bestCGMatch(
                     for: axFrame,
+                    axTitle: title,
                     among: pidEntries,
                     excluding: usedCGIDs
                 ) else {
@@ -101,7 +104,6 @@ public final class WindowEnumerator {
 
                 let role = accessibility.stringAttribute(kAXRoleAttribute, on: axWindow) ?? "AXWindow"
                 let subrole = accessibility.stringAttribute(kAXSubroleAttribute, on: axWindow)
-                let title = accessibility.stringAttribute(kAXTitleAttribute, on: axWindow) ?? ""
                 let isMinimized = accessibility.boolAttribute(kAXMinimizedAttribute, on: axWindow) ?? false
                 let isFullScreen = accessibility.boolAttribute("AXFullScreen", on: axWindow) ?? false
                 let isSizeSettable = accessibility.isAttributeSettable(kAXSizeAttribute, on: axWindow)
@@ -193,7 +195,17 @@ public final class WindowEnumerator {
                 width: Double(cgRect.size.width),
                 height: Double(cgRect.size.height)
             )
-            entries.append(CGWindowEntry(id: windowNumber, pid: pid, frame: rect, zOrder: index))
+            let cgTitle = (dict[kCGWindowName as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            entries.append(
+                CGWindowEntry(
+                    id: windowNumber,
+                    pid: pid,
+                    frame: rect,
+                    zOrder: index,
+                    title: (cgTitle?.isEmpty ?? true) ? nil : cgTitle
+                )
+            )
         }
 
         return entries
@@ -215,14 +227,54 @@ public final class WindowEnumerator {
         return ids
     }
 
+    private func prioritizedAXWindows(for appElement: AXUIElement) -> [AXUIElement] {
+        let windows = accessibility.windows(for: appElement)
+        guard windows.count > 1 else { return windows }
+
+        let focused = copyWindowAttribute(kAXFocusedWindowAttribute, on: appElement)
+        let main = copyWindowAttribute(kAXMainWindowAttribute, on: appElement)
+        guard focused != nil || main != nil else { return windows }
+
+        var prioritized: [AXUIElement] = []
+        prioritized.reserveCapacity(windows.count)
+        var remaining: [AXUIElement] = []
+        remaining.reserveCapacity(windows.count)
+
+        for win in windows {
+            if let focused, CFEqual(win, focused) {
+                prioritized.insert(win, at: 0)
+            } else if let main, CFEqual(win, main) {
+                prioritized.append(win)
+            } else {
+                remaining.append(win)
+            }
+        }
+        prioritized.append(contentsOf: remaining)
+        return prioritized
+    }
+
+    private func copyWindowAttribute(_ attribute: String, on appElement: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, attribute as CFString, &value) == .success,
+              let raw = value,
+              CFGetTypeID(raw) == AXUIElementGetTypeID()
+        else {
+            return nil
+        }
+        return unsafeDowncast(raw, to: AXUIElement.self)
+    }
+
     private func bestCGMatch(
         for axFrame: Rect,
+        axTitle: String,
         among entries: [CGWindowEntry],
         excluding used: Set<WindowID>
     ) -> CGWindowEntry? {
         let tolerance = 6.0
+        let trimmedAXTitle = axTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         var best: CGWindowEntry?
         var bestScore = Double.greatestFiniteMagnitude
+        var bestTitleMatched = false
 
         let unused = entries.filter { !used.contains($0.id) }
         for entry in unused {
@@ -233,8 +285,17 @@ public final class WindowEnumerator {
 
             if dx <= tolerance && dy <= tolerance && dw <= tolerance && dh <= tolerance {
                 let score = dx + dy + dw + dh
-                if score < bestScore {
+                let titleMatched = !trimmedAXTitle.isEmpty && entry.title == trimmedAXTitle
+                let isBetter: Bool = {
+                    if best == nil { return true }
+                    if titleMatched != bestTitleMatched && abs(score - bestScore) <= 4.0 {
+                        return titleMatched
+                    }
+                    return score < bestScore - 0.01
+                }()
+                if isBetter {
                     bestScore = score
+                    bestTitleMatched = titleMatched
                     best = entry
                 }
             }

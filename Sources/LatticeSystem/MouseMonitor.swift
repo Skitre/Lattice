@@ -15,11 +15,24 @@ public final class MouseMonitor {
 
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
+    private var cachedPrimaryHeight: Double = 0
 
     public init() {}
 
     public func start() {
         guard globalMonitor == nil else { return }
+
+        cachedPrimaryHeight = DisplayGeometry.primaryDisplayHeight()
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cachedPrimaryHeight = DisplayGeometry.primaryDisplayHeight()
+            }
+        }
 
         let mask: NSEvent.EventTypeMask = [
             .leftMouseDown,
@@ -32,8 +45,16 @@ public final class MouseMonitor {
             let typeRaw = event.type.rawValue
             let flagsRaw = event.modifierFlags.rawValue
             let appKitLoc = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                self?.handleEvent(typeRaw: typeRaw, flagsRaw: flagsRaw, appKitLocation: appKitLoc)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleEvent(typeRaw: typeRaw, flagsRaw: flagsRaw, appKitLocation: appKitLoc)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleEvent(typeRaw: typeRaw, flagsRaw: flagsRaw, appKitLocation: appKitLoc)
+                    }
+                }
             }
         }
 
@@ -41,8 +62,16 @@ public final class MouseMonitor {
             let typeRaw = event.type.rawValue
             let flagsRaw = event.modifierFlags.rawValue
             let appKitLoc = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                self?.handleEvent(typeRaw: typeRaw, flagsRaw: flagsRaw, appKitLocation: appKitLoc)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleEvent(typeRaw: typeRaw, flagsRaw: flagsRaw, appKitLocation: appKitLoc)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleEvent(typeRaw: typeRaw, flagsRaw: flagsRaw, appKitLocation: appKitLoc)
+                    }
+                }
             }
             return event
         }
@@ -57,6 +86,10 @@ public final class MouseMonitor {
             NSEvent.removeMonitor(localMonitor)
             self.localMonitor = nil
         }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         isMouseDown = false
     }
 
@@ -65,7 +98,7 @@ public final class MouseMonitor {
         let flags = NSEvent.ModifierFlags(rawValue: flagsRaw).intersection(.deviceIndependentFlagsMask)
         currentModifiers = flags
 
-        let (_, primaryHeight) = DisplayGeometry.currentDisplays()
+        let primaryHeight = cachedPrimaryHeight > 0 ? cachedPrimaryHeight : DisplayGeometry.primaryDisplayHeight()
         let axPoint = Point(
             x: Double(appKitLocation.x),
             y: primaryHeight > 0 ? (primaryHeight - Double(appKitLocation.y)) : Double(appKitLocation.y)

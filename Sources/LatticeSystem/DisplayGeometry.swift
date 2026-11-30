@@ -66,6 +66,12 @@ public enum DisplayGeometry {
         return CGRect(x: flipped.x, y: flipped.y, width: flipped.width, height: flipped.height)
     }
 
+    /// Fast, zero-IPC lookup of the primary display height in points for AppKit <-> AX Y-flip conversion.
+    @MainActor
+    public static func primaryDisplayHeight() -> Double {
+        Double(NSScreen.screens.first?.frame.height ?? 0)
+    }
+
     @MainActor
     public static func currentDisplays() -> (displays: [DisplayInfo], primaryHeight: Double) {
         let screens = NSScreen.screens

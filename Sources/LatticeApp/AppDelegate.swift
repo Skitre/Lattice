@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let borderOverlay = BorderOverlayController()
     private let dropHighlightOverlay = DropHighlightOverlayController()
     private let stackHoverBarOverlay = StackHoverBarController()
+    private let dividerOverlay = DividerOverlayController()
     private let menuBarViewModel = MenuBarViewModel()
 
     private var overviewPanelController: OverviewPanelController?
@@ -32,11 +33,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        dividerOverlay.hideAll()
         stackHoverBarOverlay.hideAll()
         controller.stop()
     }
 
     private func setupOverlays() {
+        dividerOverlay.onBeginDrag = { [weak self] divider, pointAX in
+            self?.controller.beginDividerDrag(divider, at: pointAX)
+        }
+        dividerOverlay.onUpdateDrag = { [weak self] pointAX in
+            self?.controller.updateDividerDrag(at: pointAX)
+        }
+        dividerOverlay.onFinishDrag = { [weak self] pointAX in
+            self?.controller.finishDividerDrag(at: pointAX)
+        }
+        dividerOverlay.onCancelDrag = { [weak self] in
+            self?.controller.cancelDividerDrag()
+        }
+
         stackHoverBarOverlay.onSelectWindow = { [weak self] windowID, displayID in
             self?.controller.activateWindow(windowID, on: displayID)
         }
@@ -159,10 +174,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let rect = controller.borderTargetRect
             let stackBadge = controller.focusedStackBadge
             let stackedOverlays = controller.stackedTileOverlays
+            let dividerOverlays = controller.dividerOverlays
             let isOverviewVisible = controller.isOverviewVisible
             let overviewSnapshot = controller.overviewSnapshot
             let dropHighlight = controller.dropHighlight
             let isDragging = controller.isDragging
+            let isDividerDragging = controller.isDividerDragging
+            let isCardDragging = controller.isCardDragging
             let isTrusted = controller.permissionManager.isTrusted
             let isPaused = prefs.isPaused
 
@@ -178,6 +196,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stackHoverBarOverlay.update(
                 items: stackedOverlays,
                 visible: prefs.stackHoverBarEnabled && !isPaused && isTrusted && !isDragging && !isOverviewVisible,
+                isDragging: isCardDragging,
+                accentColorHex: prefs.borderColorHex
+            )
+
+            dividerOverlay.update(
+                items: dividerOverlays,
+                visible: !isPaused && isTrusted && (!isDragging || isDividerDragging) && !isOverviewVisible,
+                isDragging: isDividerDragging,
                 accentColorHex: prefs.borderColorHex
             )
 
