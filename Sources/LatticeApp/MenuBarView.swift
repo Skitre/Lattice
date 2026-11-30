@@ -9,6 +9,8 @@ import SwiftUI
 @Observable
 final class MenuBarViewModel {
     var selectedDisplayID: DisplayID?
+    var isSavingSetup = false
+    var newSetupName = ""
 }
 
 struct MenuBarView: View {
@@ -66,6 +68,10 @@ struct MenuBarView: View {
                 Divider()
                 stackSection
             }
+
+            Divider()
+
+            setupsSection
 
             Divider()
 
@@ -572,6 +578,114 @@ struct MenuBarView: View {
             .font(.callout)
             .foregroundStyle(.secondary)
         }
+    }
+
+    private var setupsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("工作组合")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button {
+                    viewModel.isSavingSetup.toggle()
+                    if viewModel.isSavingSetup {
+                        viewModel.newSetupName = ""
+                    }
+                } label: {
+                    Label(viewModel.isSavingSetup ? "取消" : "保存当前", systemImage: viewModel.isSavingSetup ? "xmark" : "plus")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            if viewModel.isSavingSetup {
+                HStack(spacing: 6) {
+                    TextField("组合名称（留空自动命名）", text: Bindable(viewModel).newSetupName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .onSubmit { saveCurrentSetupFromMenu() }
+
+                    Button("保存") {
+                        saveCurrentSetupFromMenu()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+
+            if controller.setups.isEmpty && !viewModel.isSavingSetup {
+                Text("暂无组合，可一键保存当前多屏布局与窗口槽位")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if !controller.setups.isEmpty {
+                let rows = VStack(alignment: .leading, spacing: 2) {
+                    ForEach(controller.setups) { setup in
+                        let isActive = controller.lastAppliedSetupID == setup.id
+                        Button {
+                            controller.applySetup(id: setup.id)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: setup.iconName)
+                                    .frame(width: 16)
+                                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                Text(setup.name)
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                if isActive {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 6, height: 6)
+                                }
+                                Spacer()
+                                if let shortcut = setup.shortcut {
+                                    Text(shortcut.displayLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                isActive ? Color.accentColor.opacity(0.12) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if controller.setups.count > 4 {
+                    ScrollView {
+                        rows
+                    }
+                    .frame(maxHeight: 132)
+                } else {
+                    rows
+                }
+            }
+
+            if let message = controller.setupStatusMessage {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+    }
+
+    private func saveCurrentSetupFromMenu() {
+        _ = controller.captureCurrentSetup(name: viewModel.newSetupName)
+        viewModel.newSetupName = ""
+        viewModel.isSavingSetup = false
     }
 
     private func shortcutHint(for mode: LayoutMode) -> String {

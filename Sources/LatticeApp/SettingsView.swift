@@ -5,6 +5,11 @@ import LatticeSystem
 import Observation
 import SwiftUI
 
+enum ShortcutRecordingTarget: Equatable {
+    case action(HotKeyAction)
+    case setup(UUID)
+}
+
 @MainActor
 @Observable
 final class SettingsViewModel {
@@ -16,7 +21,13 @@ final class SettingsViewModel {
     var editingRuleID: UUID?
     var editingRuleTitleKeyword: String = ""
 
-    var recordingAction: HotKeyAction?
+    var newSetupName: String = ""
+    var newSetupIcon: String = WorkspaceSetup.availableIconNames[0]
+    var newSetupLaunchMissing: Bool = true
+    var editingSetupID: UUID?
+    var editingSetupName: String = ""
+
+    var recordingTarget: ShortcutRecordingTarget?
     var recorderHint: String?
     private var keyMonitor: Any?
 
@@ -34,9 +45,9 @@ final class SettingsViewModel {
         controller.refreshStageManagerStatus()
     }
 
-    func startRecording(_ action: HotKeyAction, controller: TilingController) {
+    func startRecording(_ target: ShortcutRecordingTarget, controller: TilingController) {
         stopRecording(controller: controller)
-        recordingAction = action
+        recordingTarget = target
         recorderHint = "请直接按下新快捷键（例如 ⌃⌥K），按 ⌫ 清空绑定，按 Esc 取消录制"
         controller.suspendHotKeysForRecording(true)
 
@@ -55,8 +66,8 @@ final class SettingsViewModel {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
-        if recordingAction != nil {
-            recordingAction = nil
+        if recordingTarget != nil {
+            recordingTarget = nil
             controller.suspendHotKeysForRecording(false)
         }
     }
@@ -66,7 +77,7 @@ final class SettingsViewModel {
         rawFlags: UInt64,
         controller: TilingController
     ) -> Bool {
-        guard let action = recordingAction else { return false }
+        guard let target = recordingTarget else { return false }
         let mods = ShortcutCombo.carbonModifiers(fromCGEventFlags: rawFlags)
 
         if keyCode == 53 && mods == 0 {
@@ -76,8 +87,8 @@ final class SettingsViewModel {
         }
 
         if (keyCode == 51 || keyCode == 117) && mods == 0 {
-            controller.setShortcut(nil, for: action)
-            recorderHint = "已清空「\(action.title)」的快捷键"
+            applyShortcut(nil, to: target, controller: controller)
+            recorderHint = "已清空「\(targetTitle(target, controller: controller))」的快捷键"
             stopRecording(controller: controller)
             return true
         }
@@ -88,10 +99,28 @@ final class SettingsViewModel {
             return true
         }
 
-        controller.setShortcut(combo, for: action)
+        applyShortcut(combo, to: target, controller: controller)
         recorderHint = nil
         stopRecording(controller: controller)
         return true
+    }
+
+    private func applyShortcut(_ combo: ShortcutCombo?, to target: ShortcutRecordingTarget, controller: TilingController) {
+        switch target {
+        case .action(let action):
+            controller.setShortcut(combo, for: action)
+        case .setup(let setupID):
+            controller.setSetupShortcut(combo, for: setupID)
+        }
+    }
+
+    private func targetTitle(_ target: ShortcutRecordingTarget, controller: TilingController) -> String {
+        switch target {
+        case .action(let action):
+            return action.title
+        case .setup(let setupID):
+            return controller.setups.first(where: { $0.id == setupID })?.name ?? "工作组合"
+        }
     }
 }
 
@@ -116,6 +145,11 @@ struct SettingsView: View {
                     Label("多屏配置", systemImage: "display.2")
                 }
 
+            setupsTab
+                .tabItem {
+                    Label("工作组合", systemImage: "square.stack.3d.up")
+                }
+
             borderTab
                 .tabItem {
                     Label("边框外观", systemImage: "square.dashed")
@@ -132,7 +166,7 @@ struct SettingsView: View {
                 }
         }
         .padding(20)
-        .frame(width: 600, height: 550)
+        .frame(width: 660, height: 560)
         .onAppear {
             viewModel.refresh(controller: controller)
         }
@@ -719,7 +753,7 @@ struct SettingsView: View {
             }
 
             List(HotKeyAction.allCases) { action in
-                let isRecording = viewModel.recordingAction == action
+                let isRecording = viewModel.recordingTarget == .action(action)
                 let combo = controller.shortcut(for: action)
                 let conflict = controller.shortcutConflicts[action]
                 let isCustom = controller.isShortcutCustomized(action)
@@ -750,7 +784,7 @@ struct SettingsView: View {
                         if isRecording {
                             viewModel.stopRecording(controller: controller)
                         } else {
-                            viewModel.startRecording(action, controller: controller)
+                            viewModel.startRecording(.action(action), controller: controller)
                         }
                     } label: {
                         Text(isRecording ? "按键录制中…" : (combo?.displayLabel ?? "未设置"))
@@ -776,6 +810,292 @@ struct SettingsView: View {
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
         }
+    }
+
+    private var setupsTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("拍摄当前所有显示器的布局模式、窗格上限、分隔比例与各区块窗口（含堆叠顺序），随时一键恢复；不在组合中的已开窗口会温和顺延保留。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(WorkspaceSetup.availableIconNames, id: \.self) { symbol in
+                            Button {
+                                viewModel.newSetupIcon = symbol
+                            } label: {
+                                Label(symbol, systemImage: symbol)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: viewModel.newSetupIcon)
+                            .frame(width: 24, height: 22)
+                    }
+                    .menuStyle(.borderedButton)
+                    .frame(width: 44)
+
+                    TextField("新工作组合名称（如：写代码 / 看文档）", text: Bindable(viewModel).newSetupName)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { captureSetupFromSettings() }
+
+                    Button("保存当前多屏状态") {
+                        captureSetupFromSettings()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                Toggle("新组合恢复时自动启动未运行的应用", isOn: Bindable(viewModel).newSetupLaunchMissing)
+                    .font(.caption)
+            }
+            .padding(10)
+            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+
+            if let message = controller.setupStatusMessage {
+                Text(message)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if case .setup = viewModel.recordingTarget, let hint = viewModel.recorderHint {
+                Text(hint)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if controller.setups.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text("还没有保存的工作组合")
+                        .font(.callout.weight(.medium))
+                    Text("先在桌面上排好你常用的窗口分布，点击上方「保存当前多屏状态」即可。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(controller.setups) { setup in
+                            setupCard(for: setup)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func setupCard(for setup: WorkspaceSetup) -> some View {
+        let isActive = controller.lastAppliedSetupID == setup.id
+        let isRecording = viewModel.recordingTarget == .setup(setup.id)
+        let conflict = controller.setupShortcutConflicts[setup.id]
+        let apps = setup.uniqueApps
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(WorkspaceSetup.availableIconNames, id: \.self) { symbol in
+                        Button {
+                            controller.updateSetupMetadata(
+                                id: setup.id,
+                                name: setup.name,
+                                iconName: symbol,
+                                launchMissingApps: setup.launchMissingApps
+                            )
+                        } label: {
+                            Label(symbol, systemImage: symbol)
+                        }
+                    }
+                } label: {
+                    Image(systemName: setup.iconName)
+                        .foregroundStyle(isActive ? Color.accentColor : .primary)
+                }
+                .menuStyle(.borderlessButton)
+                .frame(width: 28)
+
+                if viewModel.editingSetupID == setup.id {
+                    TextField("组合名称", text: Bindable(viewModel).editingSetupName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.subheadline)
+                        .onSubmit {
+                            controller.updateSetupMetadata(
+                                id: setup.id,
+                                name: viewModel.editingSetupName,
+                                iconName: setup.iconName,
+                                launchMissingApps: setup.launchMissingApps
+                            )
+                            viewModel.editingSetupID = nil
+                        }
+                    Button("确定") {
+                        controller.updateSetupMetadata(
+                            id: setup.id,
+                            name: viewModel.editingSetupName,
+                            iconName: setup.iconName,
+                            launchMissingApps: setup.launchMissingApps
+                        )
+                        viewModel.editingSetupID = nil
+                    }
+                    .controlSize(.small)
+                } else {
+                    Text(setup.name)
+                        .font(.subheadline.weight(.semibold))
+                    if isActive {
+                        Text("最近应用")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                    Button("重命名") {
+                        viewModel.editingSetupID = setup.id
+                        viewModel.editingSetupName = setup.name
+                    }
+                    .font(.caption)
+                    .buttonStyle(.link)
+                }
+
+                Spacer()
+
+                Button("应用") {
+                    controller.applySetup(id: setup.id)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("覆盖更新") {
+                    controller.overwriteSetupWithCurrentState(id: setup.id)
+                }
+                .controlSize(.small)
+
+                Button {
+                    viewModel.stopRecording(controller: controller)
+                    controller.deleteSetup(id: setup.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(Array(setup.displays.enumerated()), id: \.offset) { _, disp in
+                    let desc = disp.isEnabled && !disp.layoutMode.isFreeMode
+                        ? "\(disp.displayName) · \(disp.layoutMode.displayName)(\(disp.maxTiles))"
+                        : "\(disp.displayName) · 自由"
+                    Text(desc)
+                        .font(.caption2)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 5))
+                }
+            }
+
+            if !apps.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(apps.prefix(8), id: \.bundleID) { app in
+                        HStack(spacing: 4) {
+                            Image(nsImage: AppIconCache.shared.icon(pid: 0, bundleID: app.bundleID))
+                                .resizable()
+                                .frame(width: 14, height: 14)
+                            Text(app.appName)
+                                .font(.caption2)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.08), in: Capsule())
+                    }
+                    if apps.count > 8 {
+                        Text("+\(apps.count - 8)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Toggle("自动启动未运行应用", isOn: binding(
+                    get: { setup.launchMissingApps },
+                    set: { enabled in
+                        controller.updateSetupMetadata(
+                            id: setup.id,
+                            name: setup.name,
+                            iconName: setup.iconName,
+                            launchMissingApps: enabled
+                        )
+                    }
+                ))
+                .font(.caption)
+
+                Spacer()
+
+                if let conflict {
+                    Text(conflict.message)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
+                if setup.shortcut != nil {
+                    Button("清空") {
+                        viewModel.stopRecording(controller: controller)
+                        controller.setSetupShortcut(nil, for: setup.id)
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    if isRecording {
+                        viewModel.stopRecording(controller: controller)
+                    } else {
+                        viewModel.startRecording(.setup(setup.id), controller: controller)
+                    }
+                } label: {
+                    Text(isRecording ? "按键录制中…" : (setup.shortcut?.displayLabel ?? "绑定快捷键"))
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .frame(minWidth: 82)
+                        .background(
+                            isRecording
+                                ? Color.accentColor
+                                : (conflict != nil ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.14)),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                        .foregroundStyle(
+                            isRecording
+                                ? Color.white
+                                : (setup.shortcut == nil ? Color.secondary : Color.primary)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func captureSetupFromSettings() {
+        _ = controller.captureCurrentSetup(
+            name: viewModel.newSetupName,
+            iconName: viewModel.newSetupIcon,
+            launchMissingApps: viewModel.newSetupLaunchMissing
+        )
+        viewModel.newSetupName = ""
     }
 
     private func binding<T>(

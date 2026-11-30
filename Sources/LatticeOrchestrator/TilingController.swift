@@ -47,6 +47,9 @@ public final class TilingController {
     public private(set) var isOverviewVisible = false
     public private(set) var overviewSnapshot: OverviewSnapshot?
     public private(set) var shortcutConflicts: [HotKeyAction: ShortcutConflict] = [:]
+    public private(set) var setupShortcutConflicts: [UUID: ShortcutConflict] = [:]
+    public private(set) var lastAppliedSetupID: UUID?
+    public private(set) var setupStatusMessage: String?
     public private(set) var isScreenLocked = false
     public private(set) var isStageManagerEnabled = false
     public var stageManagerWarningDismissed = false
@@ -70,10 +73,16 @@ public final class TilingController {
     private var spaceChangeCooldownTask: Task<Void, Never>?
     private var unlockCooldownTask: Task<Void, Never>?
     private var titleGraceTask: Task<Void, Never>?
+    private var pendingSetupCleanupTask: Task<Void, Never>?
+    private var setupStatusClearTask: Task<Void, Never>?
     private var isHotKeyRecordingSuspended = false
     private var failedHotKeyRegistrations: Set<HotKeyAction> = []
+    private var failedCustomHotKeyRegistrations: Set<String> = []
     private var centeredFloatPositionedIDs: Set<WindowID> = []
     private var pendingTitleRuleDeadlines: [WindowID: Date] = [:]
+    private var pendingSetupTargets: [PendingSetupWindowTarget] = []
+    private var pendingSetupExpiry: Date?
+    private var pinnedDisplayOverrides: [WindowID: (displayID: DisplayID, deadline: Date)] = [:]
     private var dragSession: DragSession?
     private var cardDragSession: CardDragSession?
 
@@ -137,6 +146,9 @@ public final class TilingController {
         self.hotKeyCenter.onAction = { [weak self] action in
             self?.handleHotKey(action)
         }
+        self.hotKeyCenter.onCustomKey = { [weak self] storageKey in
+            self?.handleCustomHotKey(storageKey)
+        }
         self.mouseMonitor.onMouseDown = { [weak self] point in
             self?.handleMouseDown(at: point)
         }
@@ -173,12 +185,20 @@ public final class TilingController {
         unlockCooldownTask = nil
         titleGraceTask?.cancel()
         titleGraceTask = nil
+        pendingSetupCleanupTask?.cancel()
+        pendingSetupCleanupTask = nil
+        setupStatusClearTask?.cancel()
+        setupStatusClearTask = nil
         if dragSession != nil {
             liveFramePusher.endSessionAndWait()
         }
         dragSession = nil
         centeredFloatPositionedIDs.removeAll()
         pendingTitleRuleDeadlines.removeAll()
+        pendingSetupTargets.removeAll()
+        pendingSetupExpiry = nil
+        pinnedDisplayOverrides.removeAll()
+        setupStatusMessage = nil
         isScreenLocked = false
         isHotKeyRecordingSuspended = false
         observer.stop()
@@ -397,6 +417,7 @@ public final class TilingController {
         guard preferences.preferences.hotKeysEnabled, !isHotKeyRecordingSuspended else {
             hotKeyCenter.unregisterAll()
             failedHotKeyRegistrations = []
+            failedCustomHotKeyRegistrations = []
             recomputeShortcutConflicts()
             return
         }
@@ -407,7 +428,16 @@ public final class TilingController {
                 bindings[action] = combo
             }
         }
-        failedHotKeyRegistrations = hotKeyCenter.register(bindings: bindings)
+        var customBindings: [String: ShortcutCombo] = [:]
+        for setup in preferences.setups {
+            if let combo = setup.shortcut {
+                customBindings[setup.shortcutStorageKey] = combo
+            }
+        }
+
+        let result = hotKeyCenter.register(bindings: bindings, customBindings: customBindings)
+        failedHotKeyRegistrations = result.failedActions
+        failedCustomHotKeyRegistrations = result.failedCustomKeys
         recomputeShortcutConflicts()
     }
 
@@ -418,6 +448,13 @@ public final class TilingController {
             actionTitles[action.storageKey] = action.title
             if let combo = shortcut(for: action) {
                 stringBindings[action.storageKey] = combo
+            }
+        }
+        for setup in preferences.setups {
+            let key = setup.shortcutStorageKey
+            actionTitles[key] = "工作组合「\(setup.name)」"
+            if let combo = setup.shortcut {
+                stringBindings[key] = combo
             }
         }
 
@@ -443,6 +480,305 @@ public final class TilingController {
             }
         }
         shortcutConflicts = resolved
+
+        var resolvedSetups: [UUID: ShortcutConflict] = [:]
+        for setup in preferences.setups {
+            let key = setup.shortcutStorageKey
+            if let dup = duplicates[key] {
+                resolvedSetups[setup.id] = dup
+            } else if let combo = setup.shortcut,
+                      let sysConflict = ShortcutConflictChecker.matchSystemHotKey(combo: combo, systemHotKeys: systemHotKeys)
+            {
+                resolvedSetups[setup.id] = sysConflict
+            } else if failedCustomHotKeyRegistrations.contains(key) {
+                resolvedSetups[setup.id] = ShortcutConflict(
+                    kind: .registrationFailed,
+                    message: "全局快捷键注册失败（可能已被其它应用占用）"
+                )
+            }
+        }
+        setupShortcutConflicts = resolvedSetups
+    }
+
+    // MARK: - Work Setups (工作组合)
+
+    public var setups: [WorkspaceSetup] {
+        preferences.setups
+    }
+
+    @discardableResult
+    public func captureCurrentSetup(
+        name: String,
+        iconName: String = "rectangle.3.group",
+        launchMissingApps: Bool = true
+    ) -> WorkspaceSetup {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmed.isEmpty ? "工作组合 \(preferences.setups.count + 1)" : trimmed
+        let snapshots = captureDisplaySnapshots()
+        let setup = WorkspaceSetup(
+            name: resolvedName,
+            iconName: iconName,
+            displays: snapshots,
+            launchMissingApps: launchMissingApps
+        )
+        preferences.addSetup(setup)
+        lastAppliedSetupID = setup.id
+        flashSetupStatus("已保存组合「\(setup.name)」")
+        return setup
+    }
+
+    public func overwriteSetupWithCurrentState(id: UUID) {
+        guard var existing = preferences.setups.first(where: { $0.id == id }) else { return }
+        existing.displays = captureDisplaySnapshots()
+        existing.updatedAt = Date()
+        preferences.updateSetup(existing)
+        lastAppliedSetupID = existing.id
+        flashSetupStatus("已用当前多屏状态更新「\(existing.name)」")
+    }
+
+    public func updateSetupMetadata(
+        id: UUID,
+        name: String,
+        iconName: String,
+        launchMissingApps: Bool
+    ) {
+        preferences.renameSetup(
+            id: id,
+            name: name,
+            iconName: iconName,
+            launchMissingApps: launchMissingApps
+        )
+        recomputeShortcutConflicts()
+    }
+
+    public func deleteSetup(id: UUID) {
+        let deletedName = preferences.setups.first(where: { $0.id == id })?.name
+        preferences.removeSetup(id: id)
+        if lastAppliedSetupID == id {
+            lastAppliedSetupID = nil
+        }
+        applyHotKeyRegistrations()
+        if let deletedName {
+            flashSetupStatus("已删除组合「\(deletedName)」")
+        }
+    }
+
+    public func setSetupShortcut(_ combo: ShortcutCombo?, for id: UUID) {
+        preferences.setSetupShortcut(combo, for: id)
+        applyHotKeyRegistrations()
+    }
+
+    public func applySetup(id: UUID) {
+        guard !isScreenLocked,
+              let setup = preferences.setups.first(where: { $0.id == id })
+        else {
+            return
+        }
+
+        if preferences.preferences.isPaused {
+            preferences.preferences.isPaused = false
+        }
+
+        pendingSetupCleanupTask?.cancel()
+        pendingSetupCleanupTask = nil
+        pendingSetupTargets.removeAll()
+        pendingSetupExpiry = nil
+        pinnedDisplayOverrides.removeAll()
+
+        permissionManager.refresh()
+        guard permissionManager.isTrusted else {
+            for dispSnapshot in setup.displays {
+                if let live = displays.first(where: { $0.id == dispSnapshot.displayID })
+                    ?? displays.first(where: { $0.name == dispSnapshot.displayName })
+                {
+                    preferences.setLayoutMode(dispSnapshot.layoutMode, for: live.id)
+                    preferences.setDisplayEnabled(dispSnapshot.isEnabled, for: live.id)
+                    preferences.setMaxTiles(dispSnapshot.maxTiles, for: live.id)
+                    preferences.setSplitWeights(dispSnapshot.splitWeights, for: live.id)
+                }
+            }
+            lastAppliedSetupID = setup.id
+            flashSetupStatus("已应用「\(setup.name)」的屏幕配置（授权辅助功能后可自动排窗）")
+            return
+        }
+
+        let snapshot = enumerator.captureSnapshot(knownMinSizes: preferences.minSizeCache)
+        updateDisplaysAndFocusMetadata(from: snapshot)
+
+        let descriptors = snapshot.displays.map {
+            SetupDisplayDescriptor(
+                id: $0.id,
+                name: $0.name,
+                isPrimary: $0.isPrimary,
+                isBuiltIn: $0.isBuiltIn,
+                formFactor: $0.formFactor
+            )
+        }
+        let tileableWindows = snapshot.windows.filter { window in
+            RuleEngine.classify(
+                window,
+                userRules: preferences.preferences.floatRules,
+                tempFloatingIDs: workspaceState.tempFloatingIDs
+            ).isTileable
+        }
+
+        let plan = SetupMatcher.buildRestorePlan(
+            setup: setup,
+            currentDisplays: descriptors,
+            openWindows: tileableWindows
+        )
+
+        let pinDeadline = Date().addingTimeInterval(0.9)
+        for (windowID, targetDisplayID) in plan.windowDisplayMoves {
+            pinnedDisplayOverrides[windowID] = (targetDisplayID, pinDeadline)
+        }
+
+        for (displayID, dispSnapshot) in plan.displayMappings {
+            preferences.setLayoutMode(dispSnapshot.layoutMode, for: displayID)
+            preferences.setDisplayEnabled(dispSnapshot.isEnabled, for: displayID)
+            preferences.setMaxTiles(dispSnapshot.maxTiles, for: displayID)
+            preferences.setSplitWeights(dispSnapshot.splitWeights, for: displayID)
+
+            workspaceState.setLayout(dispSnapshot.layoutMode, for: displayID)
+            workspaceState.setMaxTiles(dispSnapshot.maxTiles, for: displayID)
+            workspaceState.setSplitWeights(dispSnapshot.splitWeights, for: displayID)
+
+            if dispSnapshot.isEnabled, !dispSnapshot.layoutMode.isFreeMode {
+                let slots = plan.resolvedSlotsByDisplay[displayID] ?? []
+                workspaceState.applySetupSlots(slots, for: displayID)
+            }
+        }
+
+        // Gently place any unlisted open windows trailing behind setup slots (never displacing Slot 0).
+        var gentleConfig = preferences.preferences.tilingConfig
+        gentleConfig.newWindowPlacement = .lastTile
+        let allLiveSet = snapshot.allLiveWindowIDs.isEmpty
+            ? Set(snapshot.windows.map(\.id))
+            : snapshot.allLiveWindowIDs
+        let allOnScreenSet = Set(snapshot.windows.map(\.id))
+
+        for (displayID, dispSnapshot) in plan.displayMappings
+        where dispSnapshot.isEnabled && !dispSnapshot.layoutMode.isFreeMode
+        {
+            let targetIDs = tileableWindows
+                .filter { (plan.windowDisplayMoves[$0.id] ?? $0.displayID) == displayID }
+                .map(\.id)
+            workspaceState.reconcile(
+                tileableWindowIDs: targetIDs,
+                for: displayID,
+                config: gentleConfig,
+                allLiveWindowIDs: allLiveSet,
+                onScreenWindowIDs: allOnScreenSet
+            )
+        }
+
+        performLayoutPass(snapshot: snapshot, allowMinSizeRetry: true)
+        lastAppliedSetupID = setup.id
+
+        if setup.launchMissingApps && !plan.missingBundleIDsToLaunch.isEmpty {
+            pendingSetupTargets = plan.pendingTargets
+            pendingSetupExpiry = Date().addingTimeInterval(6.0)
+            launchMissingApps(bundleIDs: plan.missingBundleIDsToLaunch)
+            pendingSetupCleanupTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(6.2))
+                guard !Task.isCancelled, let self else { return }
+                self.pendingSetupTargets.removeAll()
+                self.pendingSetupExpiry = nil
+            }
+            flashSetupStatus("已应用「\(setup.name)」，正在启动 \(plan.missingBundleIDsToLaunch.count) 个缺失应用…")
+        } else {
+            flashSetupStatus("已应用「\(setup.name)」")
+        }
+    }
+
+    private func captureDisplaySnapshots() -> [SetupDisplaySnapshot] {
+        let snapshot = permissionManager.isTrusted
+            ? enumerator.captureSnapshot(knownMinSizes: preferences.minSizeCache)
+            : nil
+        if let snapshot {
+            updateDisplaysAndFocusMetadata(from: snapshot)
+        }
+
+        let sourceDisplays = snapshot?.displays ?? displays
+        let windowMap = snapshot.map { Dictionary(uniqueKeysWithValues: $0.windows.map { ($0.id, $0) }) }
+            ?? lastWindowLookup
+
+        return sourceDisplays.map { display in
+            let mode = preferences.layoutMode(for: display.id)
+            let isEnabled = preferences.isDisplayEnabled(display.id)
+            let maxTiles = maxTiles(for: display.id)
+            let weights = preferences.splitWeights(for: display.id)
+
+            var slots: [SetupTileSlot] = []
+            if isEnabled && !mode.isFreeMode {
+                let ws = workspaceState.workspace(for: display.id)
+                for tileSlot in ws.tiles {
+                    var matchers: [SetupWindowMatcher] = []
+                    var resolvedActiveIndex = 0
+                    for winID in tileSlot.windowIDs {
+                        guard let win = windowMap[winID],
+                              let bundleID = win.bundleID,
+                              !bundleID.isEmpty
+                        else {
+                            continue
+                        }
+                        if winID == tileSlot.activeWindowID {
+                            resolvedActiveIndex = matchers.count
+                        }
+                        matchers.append(
+                            SetupWindowMatcher(
+                                bundleID: bundleID,
+                                appName: win.appName,
+                                titleHint: win.title
+                            )
+                        )
+                    }
+                    if !matchers.isEmpty {
+                        slots.append(
+                            SetupTileSlot(
+                                windows: matchers,
+                                activeIndex: resolvedActiveIndex,
+                                isManuallyStacked: tileSlot.isManuallyStacked && matchers.count > 1
+                            )
+                        )
+                    }
+                }
+            }
+
+            return SetupDisplaySnapshot(
+                displayID: display.id,
+                displayName: display.name,
+                isPrimary: display.isPrimary,
+                isBuiltIn: display.isBuiltIn,
+                formFactor: display.formFactor,
+                layoutMode: mode,
+                isEnabled: isEnabled,
+                maxTiles: maxTiles,
+                splitWeights: weights,
+                slots: slots
+            )
+        }
+    }
+
+    private func launchMissingApps(bundleIDs: [String]) {
+        for bundleID in bundleIDs {
+            guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+                continue
+            }
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in }
+        }
+    }
+
+    private func flashSetupStatus(_ message: String) {
+        setupStatusClearTask?.cancel()
+        setupStatusMessage = message
+        setupStatusClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            guard !Task.isCancelled, let self else { return }
+            self.setupStatusMessage = nil
+        }
     }
 
     public func setBorderEnabled(_ enabled: Bool) {
@@ -972,11 +1308,19 @@ public final class TilingController {
         unlockCooldownTask = nil
         titleGraceTask?.cancel()
         titleGraceTask = nil
+        pendingSetupCleanupTask?.cancel()
+        pendingSetupCleanupTask = nil
+        setupStatusClearTask?.cancel()
+        setupStatusClearTask = nil
         if dragSession != nil {
             liveFramePusher.endSessionAndWait()
         }
         dragSession = nil
         cardDragSession = nil
+        pendingSetupTargets.removeAll()
+        pendingSetupExpiry = nil
+        pinnedDisplayOverrides.removeAll()
+        setupStatusMessage = nil
         isDragging = false
         observer.isInteractionPaused = false
         borderTargetRect = nil
@@ -1046,6 +1390,13 @@ public final class TilingController {
         case .togglePause: togglePause()
         case .toggleOverview: toggleOverview()
         }
+    }
+
+    private func handleCustomHotKey(_ storageKey: String) {
+        guard let setup = preferences.setups.first(where: { $0.shortcutStorageKey == storageKey }) else {
+            return
+        }
+        applySetup(id: setup.id)
     }
 
     // MARK: - Mouse Drag & Edge Resize State Machine
@@ -1856,12 +2207,25 @@ public final class TilingController {
         let onScreenIDs = Set(snapshot.windows.map(\.id))
 
         pendingTitleRuleDeadlines = pendingTitleRuleDeadlines.filter { onScreenIDs.contains($0.key) && $0.value > now }
+        pinnedDisplayOverrides = pinnedDisplayOverrides.filter { onScreenIDs.contains($0.key) && $0.value.deadline > now }
+
+        if !pendingSetupTargets.isEmpty {
+            if now >= (pendingSetupExpiry ?? .distantPast) {
+                pendingSetupTargets.removeAll()
+                pendingSetupExpiry = nil
+            } else {
+                routePendingSetupWindows(in: snapshot, config: config, now: now)
+            }
+        }
 
         for display in snapshot.displays {
             guard preferences.isDisplayEnabled(display.id) else {
                 continue
             }
-            let displayWindows = snapshot.windows.filter { $0.displayID == display.id }
+            let displayWindows = snapshot.windows.filter { window in
+                let effectiveDisplayID = pinnedDisplayOverrides[window.id]?.displayID ?? window.displayID
+                return effectiveDisplayID == display.id
+            }
             let existingManaged = Set(workspaceState.workspace(for: display.id).allManagedWindowIDs)
             let tileable = displayWindows.filter { window in
                 guard RuleEngine.classify(
@@ -1998,6 +2362,64 @@ public final class TilingController {
 
         if didMutateAnyWindow {
             scheduleSettleRecheck()
+        }
+    }
+
+    private func routePendingSetupWindows(
+        in snapshot: WindowSnapshot,
+        config: TilingConfig,
+        now: Date
+    ) {
+        var managedEverywhere: Set<WindowID> = []
+        for ws in workspaceState.workspaces.values {
+            managedEverywhere.formUnion(ws.allManagedWindowIDs)
+        }
+
+        let candidates = snapshot.windows.filter { win in
+            !managedEverywhere.contains(win.id)
+                && RuleEngine.classify(
+                    win,
+                    userRules: preferences.preferences.floatRules,
+                    tempFloatingIDs: workspaceState.tempFloatingIDs
+                ).isTileable
+        }
+
+        for window in candidates {
+            var bestIdx: Int?
+            var bestScore = Int.min
+            for (idx, target) in pendingSetupTargets.enumerated() {
+                guard let score = SetupMatcher.matchScore(
+                    matcher: target.matcher,
+                    window: window,
+                    targetDisplayID: target.displayID
+                ) else {
+                    continue
+                }
+                if score > bestScore {
+                    bestScore = score
+                    bestIdx = idx
+                }
+            }
+            guard let matchedIdx = bestIdx else { continue }
+            let target = pendingSetupTargets.remove(at: matchedIdx)
+            if window.displayID != target.displayID {
+                pinnedDisplayOverrides[window.id] = (target.displayID, now.addingTimeInterval(0.9))
+            }
+            workspaceState.placeWindow(
+                window.id,
+                on: target.displayID,
+                preferredSlot: target.slotIndex,
+                stackIfOccupied: target.isManuallyStacked,
+                makeActive: target.makeActive,
+                config: config
+            )
+            managedEverywhere.insert(window.id)
+        }
+
+        if pendingSetupTargets.isEmpty {
+            pendingSetupExpiry = nil
+            pendingSetupCleanupTask?.cancel()
+            pendingSetupCleanupTask = nil
         }
     }
 

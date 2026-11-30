@@ -490,6 +490,78 @@ public struct WorkspaceState: Sendable {
         workspaces[displayID] = ws
     }
 
+    /// Applies resolved setup slots onto `displayID` and clears any claimed windows from other displays.
+    public mutating func applySetupSlots(_ slots: [TileSlot], for displayID: DisplayID) {
+        let claimedIDs = Set(slots.flatMap(\.windowIDs))
+        if !claimedIDs.isEmpty {
+            for key in Array(workspaces.keys) where key != displayID {
+                guard var other = workspaces[key] else { continue }
+                for id in claimedIDs {
+                    other.tiles = removing(id, from: other.tiles)
+                    other.awayTiles = removing(id, from: other.awayTiles)
+                    other.floatingOverflowIDs.removeAll { $0 == id }
+                    other.awayFloatingOverflowIDs.removeAll { $0 == id }
+                    if other.zoomedWindowID == id {
+                        other.zoomedWindowID = nil
+                    }
+                    other.awayZoomedWindowIDs.remove(id)
+                }
+                workspaces[key] = other
+            }
+        }
+
+        var ws = workspace(for: displayID)
+        ws.tiles = slots
+        ws.zoomedWindowID = nil
+        ws.floatingOverflowIDs.removeAll { claimedIDs.contains($0) }
+        for id in claimedIDs {
+            ws.awayTiles = removing(id, from: ws.awayTiles)
+            ws.awayFloatingOverflowIDs.removeAll { $0 == id }
+            ws.awayZoomedWindowIDs.remove(id)
+        }
+        workspaces[displayID] = ws
+    }
+
+    /// Places a newly launched window for a pending setup target into its preferred slot on `displayID`.
+    public mutating func placeWindow(
+        _ windowID: WindowID,
+        on displayID: DisplayID,
+        preferredSlot: Int,
+        stackIfOccupied: Bool,
+        makeActive: Bool,
+        config: TilingConfig
+    ) {
+        for key in Array(workspaces.keys) {
+            removeWindow(windowID, from: key)
+        }
+
+        var ws = workspace(for: displayID)
+        let limit = min(5, max(1, ws.maxTiles))
+        let clampedIndex = max(0, preferredSlot)
+
+        if ws.tiles.isEmpty {
+            ws.tiles = [TileSlot(windowIDs: [windowID], activeWindowID: windowID)]
+        } else if ws.tiles.count < limit && !stackIfOccupied {
+            let insertIndex = min(clampedIndex, ws.tiles.count)
+            ws.tiles.insert(TileSlot(windowIDs: [windowID], activeWindowID: windowID), at: insertIndex)
+        } else if clampedIndex < ws.tiles.count {
+            ws.tiles[clampedIndex].push(windowID, makeActive: makeActive)
+            ws.tiles[clampedIndex].isManuallyStacked = ws.tiles[clampedIndex].count > 1
+        } else if ws.tiles.count < limit {
+            ws.tiles.append(TileSlot(windowIDs: [windowID], activeWindowID: windowID))
+        } else {
+            switch config.fullScreenBehavior {
+            case .stack:
+                let tailIdx = ws.tiles.count - 1
+                ws.tiles[tailIdx].push(windowID, makeActive: makeActive)
+                ws.tiles[tailIdx].isManuallyStacked = ws.tiles[tailIdx].count > 1
+            case .floatCenter:
+                ws.floatingOverflowIDs.append(windowID)
+            }
+        }
+        workspaces[displayID] = ws
+    }
+
     private func removing(_ windowID: WindowID, from slots: [TileSlot]) -> [TileSlot] {
         slots.compactMap { slot in
             var copy = slot

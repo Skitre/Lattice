@@ -6,6 +6,7 @@ An open-source, MIT-licensed, native macOS tiling window manager built cleanly w
 
 - **5 Layout Modes**: `Grid`, `Columns`, `Rows`, `Side` (main + stacked side column), and `Free` (untiled mode)
 - **Per-Display Independent Configuration**: Each connected screen remembers its own layout mode, tile limit (`maxTiles`), tiling enable/disable state, and custom split weights
+- **Work Setups (Workspace Presets)**: Capture multi-display layouts, split weights, stacked window slots, and active tabs into named presets (`setups.json`); restore with one click or a custom global shortcut, auto-matching disconnected/replugged monitors, optionally launching missing apps into reserved slots, and gently keeping unlisted open windows
 - **Tile Stacking, Stack Hover Bar & Overview Panel**:
   - Stack multiple windows inside a single tile and cycle with `⌃⌥[` / `⌃⌥]`
   - Floating per-tile **Stack Hover Bar** pill to preview, switch, unstack, or drag windows across tiles and displays

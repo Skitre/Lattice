@@ -169,10 +169,13 @@ public enum SystemHotKeyScanner {
 @MainActor
 public final class HotKeyCenter {
     public var onAction: (@MainActor (HotKeyAction) -> Void)?
+    public var onCustomKey: (@MainActor (String) -> Void)?
 
     private var eventHandlerRef: EventHandlerRef?
     private var hotKeyRefs: [EventHotKeyRef] = []
+    private var customKeyMap: [UInt32: String] = [:]
     private let signature: OSType = 0x4C54_4345 // 'LTCE'
+    private let customKeyBaseID: UInt32 = 10_000
 
     public init() {}
 
@@ -186,8 +189,18 @@ public final class HotKeyCenter {
 
     @discardableResult
     public func register(bindings: [HotKeyAction: ShortcutCombo]) -> Set<HotKeyAction> {
+        register(bindings: bindings, customBindings: [:]).failedActions
+    }
+
+    @discardableResult
+    public func register(
+        bindings: [HotKeyAction: ShortcutCombo],
+        customBindings: [String: ShortcutCombo]
+    ) -> (failedActions: Set<HotKeyAction>, failedCustomKeys: Set<String>) {
         unregisterAll()
-        guard !bindings.isEmpty else { return [] }
+        guard !bindings.isEmpty || !customBindings.isEmpty else {
+            return ([], [])
+        }
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -204,10 +217,10 @@ public final class HotKeyCenter {
             &eventHandlerRef
         )
         guard installStatus == noErr else {
-            return Set(bindings.keys)
+            return (Set(bindings.keys), Set(customBindings.keys))
         }
 
-        var failed: Set<HotKeyAction> = []
+        var failedActions: Set<HotKeyAction> = []
         for action in bindings.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
             guard let combo = bindings[action] else { continue }
             var hotKeyRef: EventHotKeyRef?
@@ -223,10 +236,33 @@ public final class HotKeyCenter {
             if status == noErr, let hotKeyRef {
                 hotKeyRefs.append(hotKeyRef)
             } else {
-                failed.insert(action)
+                failedActions.insert(action)
             }
         }
-        return failed
+
+        var failedCustomKeys: Set<String> = []
+        for (offset, key) in customBindings.keys.sorted().enumerated() {
+            guard let combo = customBindings[key] else { continue }
+            let numericID = customKeyBaseID + UInt32(offset)
+            var hotKeyRef: EventHotKeyRef?
+            let hotKeyID = EventHotKeyID(signature: signature, id: numericID)
+            let status = RegisterEventHotKey(
+                combo.keyCode,
+                combo.modifiers,
+                hotKeyID,
+                GetApplicationEventTarget(),
+                0,
+                &hotKeyRef
+            )
+            if status == noErr, let hotKeyRef {
+                hotKeyRefs.append(hotKeyRef)
+                customKeyMap[numericID] = key
+            } else {
+                failedCustomKeys.insert(key)
+            }
+        }
+
+        return (failedActions, failedCustomKeys)
     }
 
     public func unregisterAll() {
@@ -234,6 +270,7 @@ public final class HotKeyCenter {
             UnregisterEventHotKey(ref)
         }
         hotKeyRefs.removeAll()
+        customKeyMap.removeAll()
 
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
@@ -264,11 +301,18 @@ public final class HotKeyCenter {
                 return OSStatus(eventNotHandledErr)
             }
             let center = Unmanaged<HotKeyCenter>.fromOpaque(ptr).takeUnretainedValue()
-            guard sig == center.signature, let action = HotKeyAction(rawValue: keyID) else {
+            guard sig == center.signature else {
                 return OSStatus(eventNotHandledErr)
             }
-            center.onAction?(action)
-            return noErr
+            if let action = HotKeyAction(rawValue: keyID) {
+                center.onAction?(action)
+                return noErr
+            }
+            if let customKey = center.customKeyMap[keyID] {
+                center.onCustomKey?(customKey)
+                return noErr
+            }
+            return OSStatus(eventNotHandledErr)
         }
     }
 }

@@ -87,9 +87,11 @@ public final class PreferencesStore {
     }
 
     public private(set) var minSizeCache: MinimumSizeCache
+    public private(set) var setups: [WorkspaceSetup]
 
     private let preferencesURL: URL
     private let minSizesURL: URL
+    private let setupsURL: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -97,6 +99,7 @@ public final class PreferencesStore {
         let dir = baseDirectory ?? Self.defaultSupportDirectory()
         self.preferencesURL = dir.appendingPathComponent("preferences.json")
         self.minSizesURL = dir.appendingPathComponent("min-sizes.json")
+        self.setupsURL = dir.appendingPathComponent("setups.json")
 
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -109,6 +112,14 @@ public final class PreferencesStore {
             self.preferences = loaded
         } else {
             self.preferences = AppPreferences()
+        }
+
+        if let data = try? Data(contentsOf: setupsURL),
+           let loadedSetups = try? decoder.decode([WorkspaceSetup].self, from: data)
+        {
+            self.setups = loadedSetups
+        } else {
+            self.setups = []
         }
 
         if let data = try? Data(contentsOf: minSizesURL),
@@ -260,6 +271,53 @@ public final class PreferencesStore {
         saveMinSizes()
     }
 
+    public func addSetup(_ setup: WorkspaceSetup) {
+        setups.append(setup)
+        saveSetups()
+    }
+
+    public func updateSetup(_ setup: WorkspaceSetup) {
+        guard let index = setups.firstIndex(where: { $0.id == setup.id }) else { return }
+        setups[index] = setup
+        saveSetups()
+    }
+
+    public func removeSetup(id: UUID) {
+        let before = setups.count
+        setups.removeAll { $0.id == id }
+        if setups.count != before {
+            saveSetups()
+        }
+    }
+
+    public func renameSetup(
+        id: UUID,
+        name: String,
+        iconName: String? = nil,
+        launchMissingApps: Bool? = nil
+    ) {
+        guard let index = setups.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            setups[index].name = trimmed
+        }
+        if let iconName {
+            setups[index].iconName = iconName
+        }
+        if let launchMissingApps {
+            setups[index].launchMissingApps = launchMissingApps
+        }
+        setups[index].updatedAt = Date()
+        saveSetups()
+    }
+
+    public func setSetupShortcut(_ combo: ShortcutCombo?, for id: UUID) {
+        guard let index = setups.firstIndex(where: { $0.id == id }) else { return }
+        setups[index].shortcut = combo
+        setups[index].updatedAt = Date()
+        saveSetups()
+    }
+
     private func savePreferences() {
         ensureDirectory()
         guard let data = try? encoder.encode(preferences) else { return }
@@ -270,6 +328,12 @@ public final class PreferencesStore {
         ensureDirectory()
         guard let data = try? encoder.encode(minSizeCache) else { return }
         try? data.write(to: minSizesURL, options: .atomic)
+    }
+
+    private func saveSetups() {
+        ensureDirectory()
+        guard let data = try? encoder.encode(setups) else { return }
+        try? data.write(to: setupsURL, options: .atomic)
     }
 
     private func ensureDirectory() {
