@@ -8,6 +8,7 @@ import Observation
 @Observable
 public final class PermissionManager {
     public private(set) var isTrusted: Bool
+    public private(set) var statusHint: String?
     public var onBecameTrusted: (@MainActor () -> Void)?
 
     private let trustChecker: @MainActor () -> Bool
@@ -27,6 +28,7 @@ public final class PermissionManager {
         isTrusted = nowTrusted
 
         if nowTrusted {
+            statusHint = nil
             stopPolling()
             if !previous {
                 onBecameTrusted?()
@@ -41,8 +43,11 @@ public final class PermissionManager {
         let trusted = AXIsProcessTrustedWithOptions(options)
         isTrusted = trusted
         if !trusted {
+            openSystemSettings()
+            statusHint = "已向系统请求授权并打开「辅助功能」设置。若列表中 Lattice 已勾选但仍显示等待授权（常见于重编更新后），请先关闭开关再重新开启，或选中后点「-」移除再重新拖入。"
             startPolling()
         } else {
+            statusHint = nil
             stopPolling()
             onBecameTrusted?()
         }
@@ -59,6 +64,9 @@ public final class PermissionManager {
             return
         }
         NSWorkspace.shared.open(url)
+        if !isTrusted && statusHint == nil {
+            statusHint = "请在「系统设置 -> 隐私与安全性 -> 辅助功能」中开启 Lattice；若此前已勾选但仍未生效，请先关闭再重新勾选或移除重添。"
+        }
         startPolling()
     }
 

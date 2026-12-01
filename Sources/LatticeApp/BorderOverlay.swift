@@ -83,14 +83,7 @@ public final class BorderOverlayController {
         if !isShown {
             isShown = true
             lastTargetRect = panelRect
-            panel.setFrame(panelRect, display: true)
-            panel.alphaValue = 0
-            panel.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.12
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1
-            }
+            presentWithFade(at: panelRect)
         } else {
             let maxDelta: CGFloat = {
                 guard let prev = lastTargetRect else { return .greatestFiniteMagnitude }
@@ -101,25 +94,9 @@ public final class BorderOverlayController {
                     abs(prev.height - panelRect.height)
                 )
             }()
-            let previousRect = lastTargetRect
             lastTargetRect = panelRect
-            if let previousRect, !Self.isSameScreen(previousRect, panelRect) {
-                panel.setFrame(panelRect, display: true)
-                panel.alphaValue = 0
-                panel.orderFrontRegardless()
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.10
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    panel.animator().alphaValue = 1
-                }
-            } else if maxDelta > 16 {
-                panel.alphaValue = 1
-                panel.orderFrontRegardless()
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.14
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    panel.animator().setFrame(panelRect, display: true)
-                }
+            if maxDelta > 16 {
+                presentWithFade(at: panelRect)
             } else {
                 panel.alphaValue = 1
                 panel.orderFrontRegardless()
@@ -128,10 +105,19 @@ public final class BorderOverlayController {
         }
     }
 
-    private static func isSameScreen(_ a: NSRect, _ b: NSRect) -> Bool {
-        let screenA = NSScreen.screens.first { $0.frame.intersects(a) }
-        let screenB = NSScreen.screens.first { $0.frame.intersects(b) }
-        return screenA != nil && screenA == screenB
+    private func presentWithFade(at panelRect: NSRect, duration: TimeInterval = 0.08) {
+        panel.setFrame(panelRect, display: true)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel.animator().alphaValue = 0
+        }
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 1
+        }
     }
 }
 

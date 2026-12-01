@@ -52,6 +52,13 @@ struct OnboardingView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if let hint = controller.permissionManager.statusHint, !controller.permissionManager.isTrusted {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -59,18 +66,18 @@ struct OnboardingView: View {
 
             HStack(spacing: 8) {
                 if !controller.permissionManager.isTrusted {
-                    Button("请求权限弹窗") {
+                    Button("授权并打开系统设置") {
                         controller.permissionManager.requestAccess()
                     }
                     .buttonStyle(.borderedProminent)
 
-                    Button("打开系统设置") {
-                        controller.permissionManager.openSystemSettings()
+                    Button("在访达中显示 App") {
+                        controller.permissionManager.revealAppInFinder()
                     }
                     .buttonStyle(.bordered)
 
-                    Button("在访达中显示 App") {
-                        controller.permissionManager.revealAppInFinder()
+                    Button("立即检查") {
+                        controller.permissionManager.refresh()
                     }
                     .buttonStyle(.bordered)
                 }

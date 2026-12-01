@@ -17,13 +17,16 @@ private final class UnconstrainedDividerPanel: NSPanel {
 /// between adjacent tiled windows for silky-smooth, lockstep live resizing.
 @MainActor
 public final class DividerOverlayController {
-    public var onBeginDrag: (@MainActor (TileDivider, Point) -> Rect?)?
-    public var onUpdateDrag: (@MainActor (Point) -> Rect?)?
+    public var onBeginDrag: (@MainActor (TileDivider, Point) -> DividerDragPreview?)?
+    public var onUpdateDrag: (@MainActor (Point) -> DividerDragPreview?)?
     public var onFinishDrag: (@MainActor (Point) -> Void)?
     public var onCancelDrag: (@MainActor () -> Void)?
 
     private var entries: [String: DividerEntry] = [:]
     private var activeDraggingID: String?
+    private var lastAccentColor: NSColor = .systemBlue
+    private let previewPanel: UnconstrainedDividerPanel
+    private let previewView: DividerResizePreviewView
 
     @MainActor
     private final class DividerEntry {
@@ -38,7 +41,31 @@ public final class DividerOverlayController {
         }
     }
 
-    public init() {}
+    public init() {
+        let initial = NSRect(x: 0, y: 0, width: 100, height: 100)
+        self.previewView = DividerResizePreviewView(frame: initial)
+        let panel = UnconstrainedDividerPanel(
+            contentRect: initial,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [
+            .transient,
+            .canJoinAllSpaces,
+            .fullScreenAuxiliary,
+            .ignoresCycle,
+        ]
+        panel.contentView = previewView
+        self.previewPanel = panel
+    }
 
     public func update(
         items: [DividerOverlayItem],
@@ -61,12 +88,14 @@ public final class DividerOverlayController {
             // The controller aborted the drag externally (e.g. layout/zoom hotkey mid-drag):
             // unwind view drag state and pushed resize cursor before reconciling panels.
             activeDraggingID = nil
+            hidePreview()
             for (_, entry) in entries {
                 entry.view.resetVisualState()
             }
         }
 
         let accent = NSColor(dividerHex: accentColorHex) ?? .systemBlue
+        lastAccentColor = accent
         let wantedIDs = Set(items.map(\.id))
 
         for id in Array(entries.keys) where !wantedIDs.contains(id) {
@@ -107,11 +136,28 @@ public final class DividerOverlayController {
 
     public func hideAll() {
         activeDraggingID = nil
+        hidePreview()
         for (_, entry) in entries {
             entry.view.resetVisualState()
             entry.panel.orderOut(nil)
         }
         entries.removeAll()
+    }
+
+    private func showPreview(_ preview: DividerDragPreview, accentColor: NSColor) {
+        let panelFrame = Self.toNSRect(preview.displayFrameAppKit)
+        if !previewPanel.frame.equalTo(panelFrame) {
+            previewPanel.setFrame(panelFrame, display: false)
+        }
+        previewView.preview = preview
+        previewView.accentColor = accentColor
+        previewView.needsDisplay = true
+        previewPanel.orderFrontRegardless()
+    }
+
+    private func hidePreview() {
+        previewView.preview = nil
+        previewPanel.orderOut(nil)
     }
 
     private func makeEntry(for item: DividerOverlayItem) -> DividerEntry {
@@ -148,7 +194,7 @@ public final class DividerOverlayController {
 
         view.onDragBegan = { [weak self, weak entry] pointAX in
             guard let self, let entry else { return false }
-            guard let rect = self.onBeginDrag?(entry.item.divider, pointAX) else {
+            guard let preview = self.onBeginDrag?(entry.item.divider, pointAX) else {
                 return false
             }
             self.activeDraggingID = entry.item.id
@@ -157,33 +203,39 @@ public final class DividerOverlayController {
                 other.view.resetVisualState()
                 other.panel.orderOut(nil)
             }
-            Self.movePanelFast(entry.panel, to: Self.toNSRect(rect))
+            self.showPreview(preview, accentColor: self.lastAccentColor)
+            Self.movePanelFast(entry.panel, to: Self.toNSRect(preview.dividerRectAppKit))
             entry.panel.orderFrontRegardless()
             return true
         }
 
         view.onDragMoved = { [weak self, weak entry] pointAX in
             guard let self, let entry else { return false }
-            guard let rect = self.onUpdateDrag?(pointAX) else {
+            guard let preview = self.onUpdateDrag?(pointAX) else {
                 // Controller already aborted the drag synchronously (e.g. hotkey fired before next tick):
-                // immediately unwind drag/cursor state without waiting for the next overlay update.
+                // immediately unwind drag/cursor/preview state without waiting for the next overlay update.
                 self.activeDraggingID = nil
+                self.hidePreview()
                 entry.view.resetVisualState()
                 return false
             }
-            Self.movePanelFast(entry.panel, to: Self.toNSRect(rect))
+            self.showPreview(preview, accentColor: self.lastAccentColor)
+            Self.movePanelFast(entry.panel, to: Self.toNSRect(preview.dividerRectAppKit))
+            entry.panel.orderFrontRegardless()
             return true
         }
 
         view.onDragEnded = { [weak self] pointAX in
             guard let self else { return }
             self.activeDraggingID = nil
+            self.hidePreview()
             self.onFinishDrag?(pointAX)
         }
 
         view.onDragCancelled = { [weak self] in
             guard let self else { return }
             self.activeDraggingID = nil
+            self.hidePreview()
             self.onCancelDrag?()
         }
 
@@ -433,6 +485,79 @@ private final class DividerHandleView: NSView {
             x: Double(appKitPoint.x),
             y: primaryHeight > 0 ? (primaryHeight - Double(appKitPoint.y)) : Double(appKitPoint.y)
         )
+    }
+}
+
+@MainActor
+private final class DividerResizePreviewView: NSView {
+    var preview: DividerDragPreview?
+    var accentColor: NSColor = .systemBlue
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let preview else { return }
+
+        let baseX = preview.displayFrameAppKit.x
+        let baseY = preview.displayFrameAppKit.y
+
+        for (index, rect) in preview.tileRectsAppKit.enumerated() {
+            let localRect = NSRect(
+                x: rect.x - baseX,
+                y: rect.y - baseY,
+                width: rect.width,
+                height: rect.height
+            ).insetBy(dx: 1.5, dy: 1.5)
+            guard localRect.width > 8, localRect.height > 8 else { continue }
+
+            let isHighlighted = preview.highlightedSlotIndices.contains(index)
+            let path = NSBezierPath(roundedRect: localRect, xRadius: 10, yRadius: 10)
+            accentColor.withAlphaComponent(isHighlighted ? 0.11 : 0.03).setFill()
+            path.fill()
+
+            path.lineWidth = isHighlighted ? 1.75 : 1.0
+            accentColor.withAlphaComponent(isHighlighted ? 0.72 : 0.24).setStroke()
+            path.stroke()
+        }
+
+        if let label = preview.ratioLabel {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor.white,
+            ]
+            let attrString = NSAttributedString(string: label, attributes: attrs)
+            let textSize = attrString.size()
+            let pillSize = NSSize(width: textSize.width + 18, height: textSize.height + 8)
+
+            let divLocal = NSRect(
+                x: preview.dividerRectAppKit.x - baseX,
+                y: preview.dividerRectAppKit.y - baseY,
+                width: preview.dividerRectAppKit.width,
+                height: preview.dividerRectAppKit.height
+            )
+            let rawOriginX = divLocal.midX - pillSize.width * 0.5
+            let rawOriginY = divLocal.midY - pillSize.height * 0.5
+            let clampedX = min(max(8, rawOriginX), max(8, bounds.width - pillSize.width - 8))
+            let clampedY = min(max(8, rawOriginY), max(8, bounds.height - pillSize.height - 8))
+            let pillRect = NSRect(origin: NSPoint(x: clampedX, y: clampedY), size: pillSize)
+
+            let pillPath = NSBezierPath(
+                roundedRect: pillRect,
+                xRadius: pillRect.height * 0.5,
+                yRadius: pillRect.height * 0.5
+            )
+            NSColor.black.withAlphaComponent(0.74).setFill()
+            pillPath.fill()
+
+            pillPath.lineWidth = 1.0
+            NSColor.white.withAlphaComponent(0.22).setStroke()
+            pillPath.stroke()
+
+            let textPoint = NSPoint(
+                x: pillRect.midX - textSize.width * 0.5,
+                y: pillRect.midY - textSize.height * 0.5
+            )
+            attrString.draw(at: textPoint)
+        }
     }
 }
 

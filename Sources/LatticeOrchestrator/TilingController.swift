@@ -114,16 +114,6 @@ public final class TilingController {
         var kind: DragKind
         var lastSampleTime: Date
         var pendingDropTarget: DropTarget?
-        var pendingSplitWeights: SplitWeights?
-        var activeResizeEdges: ResizeEdges = []
-        var resizeAnchorMouseAX: Point?
-        var resizeAnchorFrame: Rect?
-        var initialFrames: [WindowID: Rect] = [:]
-        var lastPreviewedFrames: [WindowID: Rect] = [:]
-        var tuckedWindowIDs: Set<WindowID> = []
-        var activelyTuckedWindowIDs: Set<WindowID> = []
-        var dynamicTuckSpecsByWindow: [WindowID: BackgroundTuckSpec] = [:]
-        var dynamicTuckOrigins: [WindowID: Point] = [:]
     }
 
     private struct DividerDragSession {
@@ -133,14 +123,8 @@ public final class TilingController {
         let initialWorkspace: DisplayWorkspace
         let initialTileFrames: [Rect]
         let initialFrames: [WindowID: Rect]
-        let slotIndexByWindow: [WindowID: Int]
-        let tuckedWindowIDs: Set<WindowID>
-        let activelyTuckedWindowIDs: Set<WindowID>
-        let dynamicTuckSpecsByWindow: [WindowID: BackgroundTuckSpec]
-        var dynamicTuckOrigins: [WindowID: Point] = [:]
         var pendingSplitWeights: SplitWeights?
-        var lastSentFrames: [WindowID: Rect] = [:]
-        var lastDividerAppKitRect: Rect?
+        var lastPreview: DividerDragPreview
     }
 
     private struct CardDragSession {
@@ -1490,7 +1474,7 @@ public final class TilingController {
 
     // MARK: - Interactive Divider Overlay Drag State Machine
 
-    public func beginDividerDrag(_ divider: TileDivider, at pointAX: Point) -> Rect? {
+    public func beginDividerDrag(_ divider: TileDivider, at pointAX: Point) -> DividerDragPreview? {
         settleRecheckTask?.cancel()
         settleRecheckTask = nil
         abortActiveDragSessions(scheduleReconcile: false)
@@ -1506,52 +1490,18 @@ public final class TilingController {
         }
 
         let ws = workspaceState.workspace(for: divider.displayID)
-        let config = preferences.preferences.tilingConfig
-
         observer.isInteractionPaused = true
         isDragging = true
         isDividerDragging = true
-        liveFramePusher.beginSession()
-
-        // Immediately pre-tuck all hidden stacked background windows on affected slots
-        // into their safe intersection `rMin ∩ rMax` so they NEVER peek out or steal AX bandwidth.
-        let tuckSpecs = SplitResizer.computeBackgroundTuckSpecs(
-            divider: divider,
-            workspace: ws,
-            initialTileFrames: prevResult.tileFrames,
-            windowLookup: lastWindowLookup,
-            bounds: display.visibleFrame,
-            config: config
-        )
-        let activeTuckSpecs = tuckSpecs.filter { !$0.alreadyParked }
-        let tuckUpdates = buildLiveTuckUpdates(from: activeTuckSpecs, snapshot: snapshot)
-        let tuckedSlotIndices = Set(tuckSpecs.map(\.slotIndex))
-
-        // Ensure each multi-window slot's active window is strictly above its hidden siblings before tucking.
-        for slotIdx in tuckedSlotIndices where ws.tiles.indices.contains(slotIdx) {
-            if let activeAX = snapshot.elements[ws.tiles[slotIdx].activeWindowID] {
-                accessibilityClient.raiseOnly(activeAX)
-            }
-        }
-
-        if !tuckUpdates.isEmpty {
-            observer.suppressSelfMutations(duration: 0.45)
-            liveFramePusher.pushTucks(tuckUpdates)
-        }
-
-        var slotIndexByWindow: [WindowID: Int] = [:]
-        for (slotIdx, slot) in ws.tiles.enumerated() {
-            for winID in slot.windowIDs {
-                slotIndexByWindow[winID] = slotIdx
-            }
-        }
-        var dynamicSpecs: [WindowID: BackgroundTuckSpec] = [:]
-        for spec in tuckSpecs where spec.requiresDynamicPositioning {
-            dynamicSpecs[spec.windowID] = spec
-        }
 
         let primaryHeight = resolvePrimaryHeight(fallback: snapshot.primaryHeight)
-        let initialAppKit = axRectToAppKitRect(divider.hitRectAX, primaryHeight: primaryHeight)
+        let preview = buildDividerDragPreview(
+            divider: divider,
+            tileFrames: prevResult.tileFrames,
+            dividerHitRectAX: divider.hitRectAX,
+            display: display,
+            primaryHeight: primaryHeight
+        )
 
         dividerDragSession = DividerDragSession(
             divider: divider,
@@ -1560,21 +1510,15 @@ public final class TilingController {
             initialWorkspace: ws,
             initialTileFrames: prevResult.tileFrames,
             initialFrames: prevResult.frames,
-            slotIndexByWindow: slotIndexByWindow,
-            tuckedWindowIDs: Set(tuckSpecs.map(\.windowID)),
-            activelyTuckedWindowIDs: Set(tuckUpdates.map(\.windowID)),
-            dynamicTuckSpecsByWindow: dynamicSpecs,
-            dynamicTuckOrigins: [:],
             pendingSplitWeights: ws.splitWeights,
-            lastSentFrames: [:],
-            lastDividerAppKitRect: initialAppKit
+            lastPreview: preview
         )
 
-        return initialAppKit
+        return preview
     }
 
-    public func updateDividerDrag(at pointAX: Point) -> Rect? {
-        guard var session = dividerDragSession, let snapshot = lastSnapshot else { return nil }
+    public func updateDividerDrag(at pointAX: Point) -> DividerDragPreview? {
+        guard var session = dividerDragSession else { return nil }
 
         let config = preferences.preferences.tilingConfig
         let padding = max(0, config.outerPadding)
@@ -1589,97 +1533,21 @@ public final class TilingController {
             innerBounds: inner,
             gap: max(0, config.windowGap)
         ) else {
-            return session.lastDividerAppKitRect
+            return session.lastPreview
         }
 
-        let effectiveLookup = effectiveWindowLookupForLiveDrag(config: config)
-        let hasObservedMinSizes = config.respectMinimumSizes && !liveFramePusher.observedTuckedMinSizes().isEmpty
-        if newWeights == session.pendingSplitWeights && !hasObservedMinSizes {
-            return session.lastDividerAppKitRect
+        if newWeights == session.pendingSplitWeights {
+            return session.lastPreview
         }
 
         var previewWS = session.initialWorkspace
         previewWS.splitWeights = newWeights
         let previewResult = LayoutEngine.computeWorkspaceLayout(
             workspace: previewWS,
-            windowLookup: effectiveLookup,
+            windowLookup: lastWindowLookup,
             bounds: session.display.visibleFrame,
             config: config
         )
-
-        let activeWindowIDs = Set(previewWS.tiles.map(\.activeWindowID))
-        var updates: [LiveFrameUpdate] = []
-        updates.reserveCapacity(previewWS.tiles.count + session.dynamicTuckSpecsByWindow.count)
-
-        // Push ONLY active foreground windows whose target actually changed relative to their initial/last-sent
-        // layout frame; tucked background windows stay safely parked and consume 0 AX IPCs during the drag!
-        for (winID, targetRect) in previewResult.frames where !session.tuckedWindowIDs.contains(winID) {
-            guard let axEl = snapshot.elements[winID],
-                  let win = lastWindowLookup[winID]
-            else {
-                continue
-            }
-            let prevRect = session.lastSentFrames[winID] ?? session.initialFrames[winID] ?? win.frame
-            guard !prevRect.approximatelyEquals(targetRect, tolerance: 0.5) else {
-                continue
-            }
-            session.lastSentFrames[winID] = targetRect
-            updates.append(
-                LiveFrameUpdate(
-                    windowID: winID,
-                    pid: win.pid,
-                    element: axEl,
-                    appElement: snapshot.appElements[win.pid],
-                    targetFrame: targetRect,
-                    previousFrame: win.frame,
-                    isPriorityForeground: activeWindowIDs.contains(winID),
-                    slotKey: session.slotIndexByWindow[winID]
-                )
-            )
-        }
-
-        // For rare translating slots where rMin ∩ rMax was disjoint (e.g. ultrawide Slot 1 with skewed weights),
-        // keep the pre-shrunk background window inside its live tile using position-only updates (0 setSize reflows).
-        if !session.dynamicTuckSpecsByWindow.isEmpty {
-            let actualTucked = liveFramePusher.actualTuckedFrames()
-            for (winID, spec) in session.dynamicTuckSpecsByWindow {
-                guard previewResult.tileFrames.indices.contains(spec.slotIndex),
-                      let axEl = snapshot.elements[winID],
-                      let win = lastWindowLookup[winID]
-                else {
-                    continue
-                }
-                let liveTile = previewResult.tileFrames[spec.slotIndex]
-                let currentSize = actualTucked[winID]?.size ?? spec.targetSize
-                let currentOrigin = session.dynamicTuckOrigins[winID] ?? actualTucked[winID]?.origin ?? spec.safeOrigin
-                if let nextOrigin = SplitResizer.clampedTuckOrigin(
-                    currentOrigin: currentOrigin,
-                    tuckedSize: currentSize,
-                    within: liveTile
-                ) {
-                    session.dynamicTuckOrigins[winID] = nextOrigin
-                    updates.append(
-                        LiveFrameUpdate(
-                            windowID: winID,
-                            pid: win.pid,
-                            element: axEl,
-                            appElement: snapshot.appElements[win.pid],
-                            targetFrame: Rect(origin: nextOrigin, size: currentSize),
-                            previousFrame: Rect(origin: currentOrigin, size: currentSize),
-                            isPriorityForeground: false,
-                            slotKey: spec.slotIndex
-                        )
-                    )
-                }
-            }
-        }
-
-        if !updates.isEmpty {
-            observer.suppressSelfMutations(duration: 0.35)
-            liveFramePusher.push(updates: updates)
-        }
-
-        session.pendingSplitWeights = newWeights
 
         let updatedDividers = SplitResizer.computeDividers(
             workspace: previewWS,
@@ -1687,12 +1555,19 @@ public final class TilingController {
             bounds: session.display.visibleFrame,
             config: config
         )
-        if let matched = updatedDividers.first(where: { $0.id == session.divider.id }) {
-            session.lastDividerAppKitRect = axRectToAppKitRect(matched.hitRectAX, primaryHeight: session.primaryHeight)
-        }
+        let dividerHitAX = updatedDividers.first(where: { $0.id == session.divider.id })?.hitRectAX
+            ?? session.divider.hitRectAX
 
+        session.pendingSplitWeights = newWeights
+        session.lastPreview = buildDividerDragPreview(
+            divider: session.divider,
+            tileFrames: previewResult.tileFrames,
+            dividerHitRectAX: dividerHitAX,
+            display: session.display,
+            primaryHeight: session.primaryHeight
+        )
         dividerDragSession = session
-        return session.lastDividerAppKitRect
+        return session.lastPreview
     }
 
     public func finishDividerDrag(at pointAX: Point) {
@@ -1716,44 +1591,13 @@ public final class TilingController {
             gap: max(0, config.windowGap)
         ) ?? session.pendingSplitWeights ?? session.initialWorkspace.splitWeights
 
-        let effectiveLookup = effectiveWindowLookupForLiveDrag(config: config)
-        preferences.setSplitWeights(finalWeights, for: session.display.id)
-        workspaceState.setSplitWeights(finalWeights, for: session.display.id)
-
-        var finalWS = session.initialWorkspace
-        finalWS.splitWeights = finalWeights
-        let finalResult = LayoutEngine.computeWorkspaceLayout(
-            workspace: finalWS,
-            windowLookup: effectiveLookup,
-            bounds: session.display.visibleFrame,
-            config: config
-        )
-
-        let finalUpdates = buildFinalRestoreUpdates(
-            frames: finalResult.frames,
-            workspace: finalWS,
-            tuckedWindowIDs: session.tuckedWindowIDs,
-            activelyTuckedWindowIDs: session.activelyTuckedWindowIDs,
-            lastSentFrames: session.lastSentFrames,
+        commitSplitWeightsOneShot(
+            finalWeights,
+            display: session.display,
+            workspace: session.initialWorkspace,
             initialFrames: session.initialFrames,
-            snapshot: lastSnapshot
-        )
-        let raiseTargets = buildRaiseTargetsForTuckedSlots(
-            workspace: finalWS,
-            tuckedWindowIDs: session.tuckedWindowIDs,
-            snapshot: lastSnapshot
-        )
-
-        observer.suppressSelfMutations(duration: 0.45)
-        let completed = liveFramePusher.finishSession(
-            finalUpdates: finalUpdates,
-            raiseAfterRestore: raiseTargets,
-            timeout: 0.30
-        )
-        commitPostDragLayoutAndScheduleReconcile(
-            displayID: session.display.id,
-            result: finalResult,
-            slowAppTimedOut: !completed
+            forceIncludeWindowIDs: [],
+            config: config
         )
     }
 
@@ -1767,8 +1611,7 @@ public final class TilingController {
     }
 
     /// Cleanly aborts any in-flight divider, native edge-resize/move, or stacked-card drag so
-    /// state transitions (pause, overview, hotkeys, stop) never leave `observer.isInteractionPaused`,
-    /// tucked background windows, or suppressed `AXEnhancedUserInterface` behind.
+    /// state transitions (pause, overview, hotkeys, stop) never leave `observer.isInteractionPaused` behind.
     private func abortActiveDragSessions(scheduleReconcile: Bool) {
         let activeDividerSession = dividerDragSession
         let activeDragSession = dragSession
@@ -1797,6 +1640,8 @@ public final class TilingController {
     }
 
     private func restoreDividerDragSession(_ session: DividerDragSession, scheduleReconcile: Bool) {
+        // Preview-mode divider drags perform zero live AX mutations, so aborting requires zero AX restores.
+        liveFramePusher.endSessionAndWait()
         let config = preferences.preferences.tilingConfig
         let originalResult = LayoutEngine.computeWorkspaceLayout(
             workspace: session.initialWorkspace,
@@ -1804,81 +1649,147 @@ public final class TilingController {
             bounds: session.display.visibleFrame,
             config: config
         )
-        let restoreUpdates = buildFinalRestoreUpdates(
-            frames: originalResult.frames,
-            workspace: session.initialWorkspace,
-            tuckedWindowIDs: session.tuckedWindowIDs,
-            activelyTuckedWindowIDs: session.activelyTuckedWindowIDs,
-            lastSentFrames: session.lastSentFrames,
-            initialFrames: session.initialFrames,
-            snapshot: lastSnapshot
-        )
-        let raiseTargets = buildRaiseTargetsForTuckedSlots(
-            workspace: session.initialWorkspace,
-            tuckedWindowIDs: session.tuckedWindowIDs,
-            snapshot: lastSnapshot
-        )
-
-        observer.suppressSelfMutations(duration: 0.45)
-        let completed = liveFramePusher.finishSession(
-            finalUpdates: restoreUpdates,
-            raiseAfterRestore: raiseTargets,
-            timeout: 0.30
-        )
         commitPostDragLayoutAndScheduleReconcile(
             displayID: session.display.id,
             result: originalResult,
-            slowAppTimedOut: !completed,
+            slowAppTimedOut: false,
             refreshOverlays: scheduleReconcile,
             scheduleReconcile: scheduleReconcile
         )
     }
 
     private func restoreNativeDragSession(_ session: DragSession, scheduleReconcile: Bool) {
+        liveFramePusher.endSessionAndWait()
         guard session.kind == .resizing else { return }
+        if scheduleReconcile {
+            settleRecheckTask?.cancel()
+            settleRecheckTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled,
+                      let self,
+                      !self.isScreenLocked,
+                      self.dragSession == nil,
+                      self.dividerDragSession == nil,
+                      self.cardDragSession == nil
+                else {
+                    return
+                }
+                self.retileAll()
+            }
+        }
+    }
 
-        if let snapshot = lastSnapshot,
-           let display = snapshot.displays.first(where: { $0.id == session.displayID })
-        {
-            let ws = workspaceState.workspace(for: session.displayID)
-            let config = preferences.preferences.tilingConfig
-            let originalResult = LayoutEngine.computeWorkspaceLayout(
-                workspace: ws,
-                windowLookup: lastWindowLookup,
-                bounds: display.visibleFrame,
-                config: config
-            )
-            let restoreUpdates = buildFinalRestoreUpdates(
-                frames: originalResult.frames,
-                workspace: ws,
-                tuckedWindowIDs: session.tuckedWindowIDs,
-                activelyTuckedWindowIDs: session.activelyTuckedWindowIDs,
-                lastSentFrames: session.lastPreviewedFrames,
-                initialFrames: session.initialFrames,
-                excludeWindowIDs: [session.windowID],
-                snapshot: snapshot
-            )
-            let raiseTargets = buildRaiseTargetsForTuckedSlots(
-                workspace: ws,
-                tuckedWindowIDs: session.tuckedWindowIDs,
-                snapshot: snapshot
-            )
+    private func buildDividerDragPreview(
+        divider: TileDivider,
+        tileFrames: [Rect],
+        dividerHitRectAX: Rect,
+        display: DisplayInfo,
+        primaryHeight: Double
+    ) -> DividerDragPreview {
+        let tileRectsAppKit = tileFrames.map { axRectToAppKitRect($0, primaryHeight: primaryHeight) }
+        let dividerRectAppKit = axRectToAppKitRect(dividerHitRectAX, primaryHeight: primaryHeight)
+        let displayFrameAppKit = axRectToAppKitRect(display.visibleFrame, primaryHeight: primaryHeight)
+        let highlighted = Set(divider.leadingSlotIndices + divider.trailingSlotIndices)
+
+        let ratioLabel: String? = {
+            let leadRects = divider.leadingSlotIndices.compactMap { tileFrames.indices.contains($0) ? tileFrames[$0] : nil }
+            let trailRects = divider.trailingSlotIndices.compactMap { tileFrames.indices.contains($0) ? tileFrames[$0] : nil }
+            guard !leadRects.isEmpty, !trailRects.isEmpty else { return nil }
+
+            let leadSpan: Double
+            let trailSpan: Double
+            if divider.axis == .vertical {
+                let minLead = leadRects.map(\.minX).min() ?? 0
+                let maxLead = leadRects.map(\.maxX).max() ?? 0
+                let minTrail = trailRects.map(\.minX).min() ?? 0
+                let maxTrail = trailRects.map(\.maxX).max() ?? 0
+                leadSpan = max(0, maxLead - minLead)
+                trailSpan = max(0, maxTrail - minTrail)
+            } else {
+                let minLead = leadRects.map(\.minY).min() ?? 0
+                let maxLead = leadRects.map(\.maxY).max() ?? 0
+                let minTrail = trailRects.map(\.minY).min() ?? 0
+                let maxTrail = trailRects.map(\.maxY).max() ?? 0
+                leadSpan = max(0, maxLead - minLead)
+                trailSpan = max(0, maxTrail - minTrail)
+            }
+            let total = leadSpan + trailSpan
+            guard total > 1 else { return nil }
+            let leadPct = Int(((leadSpan / total) * 100.0).rounded())
+            let clampedLead = min(99, max(1, leadPct))
+            return "\(clampedLead)% · \(100 - clampedLead)%"
+        }()
+
+        return DividerDragPreview(
+            dividerRectAppKit: dividerRectAppKit,
+            displayFrameAppKit: displayFrameAppKit,
+            tileRectsAppKit: tileRectsAppKit,
+            highlightedSlotIndices: highlighted,
+            ratioLabel: ratioLabel
+        )
+    }
+
+    private func commitSplitWeightsOneShot(
+        _ finalWeights: SplitWeights,
+        display: DisplayInfo,
+        workspace: DisplayWorkspace,
+        initialFrames: [WindowID: Rect],
+        forceIncludeWindowIDs: Set<WindowID>,
+        config: TilingConfig
+    ) {
+        preferences.setSplitWeights(finalWeights, for: display.id)
+        workspaceState.setSplitWeights(finalWeights, for: display.id)
+
+        var finalWS = workspace
+        finalWS.splitWeights = finalWeights
+        let finalResult = LayoutEngine.computeWorkspaceLayout(
+            workspace: finalWS,
+            windowLookup: lastWindowLookup,
+            bounds: display.visibleFrame,
+            config: config
+        )
+
+        let finalUpdates = buildFinalRestoreUpdates(
+            frames: finalResult.frames,
+            workspace: finalWS,
+            tuckedWindowIDs: [],
+            activelyTuckedWindowIDs: [],
+            lastSentFrames: [:],
+            initialFrames: initialFrames,
+            forceIncludeWindowIDs: forceIncludeWindowIDs,
+            snapshot: lastSnapshot
+        )
+
+        let changedSlotWindowIDs = Set(finalUpdates.map(\.windowID))
+        var raiseTargets: [LiveRaiseTarget] = []
+        if let snapshot = lastSnapshot {
+            for slot in finalWS.tiles where slot.count > 1 {
+                guard slot.windowIDs.contains(where: { changedSlotWindowIDs.contains($0) }) else { continue }
+                let activeID = slot.activeWindowID
+                if let axEl = snapshot.elements[activeID], let win = lastWindowLookup[activeID] {
+                    raiseTargets.append(LiveRaiseTarget(windowID: activeID, pid: win.pid, element: axEl))
+                }
+            }
+        }
+
+        let completed: Bool
+        if !finalUpdates.isEmpty || !raiseTargets.isEmpty {
             observer.suppressSelfMutations(duration: 0.45)
-            let completed = liveFramePusher.finishSession(
-                finalUpdates: restoreUpdates,
+            liveFramePusher.beginSession()
+            completed = liveFramePusher.finishSession(
+                finalUpdates: finalUpdates,
                 raiseAfterRestore: raiseTargets,
-                timeout: 0.30
-            )
-            commitPostDragLayoutAndScheduleReconcile(
-                displayID: session.displayID,
-                result: originalResult,
-                slowAppTimedOut: !completed,
-                refreshOverlays: scheduleReconcile,
-                scheduleReconcile: scheduleReconcile
+                timeout: 0.35
             )
         } else {
-            liveFramePusher.endSessionAndWait()
+            completed = true
         }
+
+        commitPostDragLayoutAndScheduleReconcile(
+            displayID: display.id,
+            result: finalResult,
+            slowAppTimedOut: !completed
+        )
     }
 
     // MARK: - Mouse Drag & Edge Resize State Machine
@@ -1977,8 +1888,7 @@ public final class TilingController {
                 initialFrame: liveFrame,
                 kind: .undecided,
                 lastSampleTime: .distantPast,
-                pendingDropTarget: nil,
-                pendingSplitWeights: nil
+                pendingDropTarget: nil
             )
             return
         }
@@ -2026,49 +1936,18 @@ public final class TilingController {
             let posMoved = abs(currentFrame.x - session.initialFrame.x) > 10.0
                 || abs(currentFrame.y - session.initialFrame.y) > 10.0
 
-            if session.isResizeEdgeHit && sizeChanged, let slotIndex = session.slotIndex {
+            if session.isResizeEdgeHit && sizeChanged, session.slotIndex != nil {
                 let edges = SplitResizer.detectResizedEdges(
                     oldFrame: session.initialFrame,
                     newFrame: currentFrame,
                     threshold: 1.0
                 )
                 if !edges.isEmpty {
+                    // Let macOS resize the grabbed window natively at 120fps without cross-process AX interference;
+                    // neighboring tiles and stacked siblings will settle cleanly in one shot on mouseUp.
                     session.kind = .resizing
-                    session.activeResizeEdges = edges
-                    session.resizeAnchorMouseAX = pointAX
-                    session.resizeAnchorFrame = currentFrame
                     isDragging = true
-                    liveFramePusher.beginSession()
-
-                    // Pre-tuck hidden stacked background siblings on affected slots.
-                    if let display = snapshot.displays.first(where: { $0.id == session.displayID }),
-                       let prevResult = lastResultsByDisplay[session.displayID]
-                    {
-                        let ws = workspaceState.workspace(for: session.displayID)
-                        let config = preferences.preferences.tilingConfig
-                        session.initialFrames = prevResult.frames
-                        let tuckSpecs = SplitResizer.computeBackgroundTuckSpecsForEdgeResize(
-                            workspace: ws,
-                            initialTileFrames: prevResult.tileFrames,
-                            resizedSlotIndex: slotIndex,
-                            edges: edges,
-                            windowLookup: lastWindowLookup,
-                            bounds: display.visibleFrame,
-                            config: config,
-                            excludingWindowIDs: [session.windowID]
-                        )
-                        let activeTuckSpecs = tuckSpecs.filter { !$0.alreadyParked }
-                        let tuckUpdates = buildLiveTuckUpdates(from: activeTuckSpecs, snapshot: snapshot)
-                        session.tuckedWindowIDs = Set(tuckSpecs.map(\.windowID))
-                        session.activelyTuckedWindowIDs = Set(tuckUpdates.map(\.windowID))
-                        for spec in tuckSpecs where spec.requiresDynamicPositioning {
-                            session.dynamicTuckSpecsByWindow[spec.windowID] = spec
-                        }
-                        if !tuckUpdates.isEmpty {
-                            observer.suppressSelfMutations(duration: 0.45)
-                            liveFramePusher.pushTucks(tuckUpdates)
-                        }
-                    }
+                    dropHighlight = nil
                 }
             } else if posMoved {
                 session.kind = .moving
@@ -2078,33 +1957,6 @@ public final class TilingController {
 
         switch session.kind {
         case .resizing:
-            let liveFrame: Rect
-            if let anchorMouse = session.resizeAnchorMouseAX,
-               let anchorFrame = session.resizeAnchorFrame,
-               !session.activeResizeEdges.isEmpty
-            {
-                liveFrame = SplitResizer.projectedFrame(
-                    anchorFrame: anchorFrame,
-                    edges: session.activeResizeEdges,
-                    deltaX: pointAX.x - anchorMouse.x,
-                    deltaY: pointAX.y - anchorMouse.y
-                )
-            } else if let axEl = snapshot.elements[session.windowID],
-                      let queried = accessibilityClient.frame(of: axEl)
-            {
-                liveFrame = queried
-            } else {
-                dragSession = session
-                return
-            }
-
-            if let newWeights = computeAndPreviewSplitResize(
-                session: &session,
-                liveFrame: liveFrame,
-                snapshot: snapshot
-            ) {
-                session.pendingSplitWeights = newWeights
-            }
             dropHighlight = nil
 
         case .moving:
@@ -2175,68 +2027,26 @@ public final class TilingController {
 
         switch session.kind {
         case .resizing:
-            let resolvedWeights: SplitWeights? = {
-                if let snapshot = lastSnapshot,
-                   let axEl = snapshot.elements[session.windowID],
-                   let finalFrame = accessibilityClient.frame(of: axEl),
-                   let finalWeights = computeFinalSplitWeights(
-                       session: session,
-                       finalFrame: finalFrame,
-                       snapshot: snapshot
-                   ) ?? session.pendingSplitWeights
-                {
-                    return finalWeights
-                }
-                return session.pendingSplitWeights
-            }()
-
-            if let finalWeights = resolvedWeights {
-                let effectiveLookup = effectiveWindowLookupForLiveDrag(config: preferences.preferences.tilingConfig)
-                preferences.setSplitWeights(finalWeights, for: session.displayID)
-                workspaceState.setSplitWeights(finalWeights, for: session.displayID)
-
-                if let snapshot = lastSnapshot,
-                   let display = snapshot.displays.first(where: { $0.id == session.displayID })
-                {
-                    let ws = workspaceState.workspace(for: session.displayID)
-                    let finalResult = LayoutEngine.computeWorkspaceLayout(
-                        workspace: ws,
-                        windowLookup: effectiveLookup,
-                        bounds: display.visibleFrame,
-                        config: preferences.preferences.tilingConfig
-                    )
-                    let finalUpdates = buildFinalRestoreUpdates(
-                        frames: finalResult.frames,
-                        workspace: ws,
-                        tuckedWindowIDs: session.tuckedWindowIDs,
-                        activelyTuckedWindowIDs: session.activelyTuckedWindowIDs,
-                        lastSentFrames: session.lastPreviewedFrames,
-                        initialFrames: session.initialFrames,
-                        forceIncludeWindowIDs: [session.windowID],
-                        snapshot: snapshot
-                    )
-                    let raiseTargets = buildRaiseTargetsForTuckedSlots(
-                        workspace: ws,
-                        tuckedWindowIDs: session.tuckedWindowIDs,
-                        snapshot: snapshot
-                    )
-                    observer.suppressSelfMutations(duration: 0.45)
-                    let completed = liveFramePusher.finishSession(
-                        finalUpdates: finalUpdates,
-                        raiseAfterRestore: raiseTargets,
-                        timeout: 0.30
-                    )
-                    commitPostDragLayoutAndScheduleReconcile(
-                        displayID: session.displayID,
-                        result: finalResult,
-                        slowAppTimedOut: !completed
-                    )
-                    return
-                } else {
-                    liveFramePusher.endSessionAndWait()
-                }
-            } else {
-                liveFramePusher.endSessionAndWait()
+            if let snapshot = lastSnapshot,
+               let axEl = snapshot.elements[session.windowID],
+               let finalFrame = accessibilityClient.frame(of: axEl),
+               let finalWeights = computeFinalSplitWeights(
+                   session: session,
+                   finalFrame: finalFrame,
+                   snapshot: snapshot
+               ),
+               let display = snapshot.displays.first(where: { $0.id == session.displayID })
+            {
+                let prevFrames = lastResultsByDisplay[session.displayID]?.frames ?? [:]
+                commitSplitWeightsOneShot(
+                    finalWeights,
+                    display: display,
+                    workspace: workspaceState.workspace(for: session.displayID),
+                    initialFrames: prevFrames,
+                    forceIncludeWindowIDs: [session.windowID],
+                    config: preferences.preferences.tilingConfig
+                )
+                return
             }
             retileAll()
 
@@ -2346,31 +2156,6 @@ public final class TilingController {
         }
     }
 
-    private func buildLiveTuckUpdates(
-        from specs: [BackgroundTuckSpec],
-        snapshot: WindowSnapshot
-    ) -> [LiveTuckUpdate] {
-        specs.compactMap { spec in
-            guard let axEl = snapshot.elements[spec.windowID],
-                  let win = lastWindowLookup[spec.windowID]
-            else {
-                return nil
-            }
-            return LiveTuckUpdate(
-                windowID: spec.windowID,
-                pid: win.pid,
-                element: axEl,
-                appElement: snapshot.appElements[win.pid],
-                safeOrigin: spec.safeOrigin,
-                targetSize: spec.targetSize,
-                slotBounds: spec.slotBounds,
-                anchorRight: spec.anchorRight,
-                anchorBottom: spec.anchorBottom,
-                slotKey: spec.slotIndex
-            )
-        }
-    }
-
     private func buildFinalRestoreUpdates(
         frames: [WindowID: Rect],
         workspace: DisplayWorkspace,
@@ -2418,44 +2203,6 @@ public final class TilingController {
             )
         }
         return updates
-    }
-
-    private func buildRaiseTargetsForTuckedSlots(
-        workspace: DisplayWorkspace,
-        tuckedWindowIDs: Set<WindowID>,
-        snapshot: WindowSnapshot?
-    ) -> [LiveRaiseTarget] {
-        guard !tuckedWindowIDs.isEmpty, let snapshot else { return [] }
-        var targets: [LiveRaiseTarget] = []
-        for slot in workspace.tiles where slot.count > 1 {
-            guard slot.windowIDs.contains(where: { tuckedWindowIDs.contains($0) }) else { continue }
-            let activeID = slot.activeWindowID
-            guard let axEl = snapshot.elements[activeID],
-                  let win = lastWindowLookup[activeID]
-            else {
-                continue
-            }
-            targets.append(LiveRaiseTarget(windowID: activeID, pid: win.pid, element: axEl))
-        }
-        return targets
-    }
-
-    private func effectiveWindowLookupForLiveDrag(config: TilingConfig) -> [WindowID: ManagedWindow] {
-        guard config.respectMinimumSizes else { return lastWindowLookup }
-        let observed = liveFramePusher.observedTuckedMinSizes()
-        guard !observed.isEmpty else { return lastWindowLookup }
-
-        var merged = lastWindowLookup
-        for (winID, minSize) in observed {
-            guard var win = merged[winID] else { continue }
-            let existing = win.knownMinSize ?? .zero
-            win.knownMinSize = Size(
-                width: max(existing.width, minSize.width),
-                height: max(existing.height, minSize.height)
-            )
-            merged[winID] = win
-        }
-        return merged
     }
 
     private func commitPostDragLayoutAndScheduleReconcile(
@@ -2545,132 +2292,6 @@ public final class TilingController {
             gap: max(0, config.windowGap),
             edgeThreshold: 1.0
         )
-    }
-
-    private func computeAndPreviewSplitResize(
-        session: inout DragSession,
-        liveFrame: Rect,
-        snapshot: WindowSnapshot
-    ) -> SplitWeights? {
-        guard let slotIndex = session.slotIndex,
-              let display = snapshot.displays.first(where: { $0.id == session.displayID }),
-              let prevResult = lastResultsByDisplay[session.displayID]
-        else {
-            return nil
-        }
-
-        let config = preferences.preferences.tilingConfig
-        let padding = max(0, config.outerPadding)
-        let inner = display.visibleFrame.insetBy(dx: padding, dy: padding)
-        let ws = workspaceState.workspace(for: session.displayID)
-
-        guard let newWeights = SplitResizer.applyResize(
-            workspace: ws,
-            tileFrames: prevResult.tileFrames,
-            resizedSlotIndex: slotIndex,
-            oldFrame: session.initialFrame,
-            newFrame: liveFrame,
-            innerBounds: inner,
-            gap: max(0, config.windowGap),
-            edgeThreshold: 1.0
-        ) else {
-            return nil
-        }
-
-        let effectiveLookup = effectiveWindowLookupForLiveDrag(config: config)
-        let hasObservedMinSizes = config.respectMinimumSizes && !liveFramePusher.observedTuckedMinSizes().isEmpty
-        if newWeights == session.pendingSplitWeights && !hasObservedMinSizes {
-            return newWeights
-        }
-
-        var previewWS = ws
-        previewWS.splitWeights = newWeights
-        let previewResult = LayoutEngine.computeWorkspaceLayout(
-            workspace: previewWS,
-            windowLookup: effectiveLookup,
-            bounds: display.visibleFrame,
-            config: config
-        )
-
-        var slotIndexByWindow: [WindowID: Int] = [:]
-        for (idx, slot) in ws.tiles.enumerated() {
-            for winID in slot.windowIDs {
-                slotIndexByWindow[winID] = idx
-            }
-        }
-
-        let activeWindowIDs = Set(ws.tiles.map(\.activeWindowID))
-        var updates: [LiveFrameUpdate] = []
-        updates.reserveCapacity(ws.tiles.count + session.dynamicTuckSpecsByWindow.count)
-
-        // Push active foreground neighbors (skipping already-tucked hidden background siblings).
-        for (winID, targetRect) in previewResult.frames
-        where winID != session.windowID && !session.tuckedWindowIDs.contains(winID)
-        {
-            guard let axEl = snapshot.elements[winID],
-                  let win = lastWindowLookup[winID]
-            else {
-                continue
-            }
-            let prevRect = session.lastPreviewedFrames[winID] ?? session.initialFrames[winID] ?? win.frame
-            guard !prevRect.approximatelyEquals(targetRect, tolerance: 0.5) else {
-                continue
-            }
-            session.lastPreviewedFrames[winID] = targetRect
-            updates.append(
-                LiveFrameUpdate(
-                    windowID: winID,
-                    pid: win.pid,
-                    element: axEl,
-                    appElement: snapshot.appElements[win.pid],
-                    targetFrame: targetRect,
-                    previousFrame: win.frame,
-                    isPriorityForeground: activeWindowIDs.contains(winID),
-                    slotKey: slotIndexByWindow[winID]
-                )
-            )
-        }
-
-        if !session.dynamicTuckSpecsByWindow.isEmpty {
-            let actualTucked = liveFramePusher.actualTuckedFrames()
-            for (winID, spec) in session.dynamicTuckSpecsByWindow {
-                guard previewResult.tileFrames.indices.contains(spec.slotIndex),
-                      let axEl = snapshot.elements[winID],
-                      let win = lastWindowLookup[winID]
-                else {
-                    continue
-                }
-                let liveTile = previewResult.tileFrames[spec.slotIndex]
-                let currentSize = actualTucked[winID]?.size ?? spec.targetSize
-                let currentOrigin = session.dynamicTuckOrigins[winID] ?? actualTucked[winID]?.origin ?? spec.safeOrigin
-                if let nextOrigin = SplitResizer.clampedTuckOrigin(
-                    currentOrigin: currentOrigin,
-                    tuckedSize: currentSize,
-                    within: liveTile
-                ) {
-                    session.dynamicTuckOrigins[winID] = nextOrigin
-                    updates.append(
-                        LiveFrameUpdate(
-                            windowID: winID,
-                            pid: win.pid,
-                            element: axEl,
-                            appElement: snapshot.appElements[win.pid],
-                            targetFrame: Rect(origin: nextOrigin, size: currentSize),
-                            previousFrame: Rect(origin: currentOrigin, size: currentSize),
-                            isPriorityForeground: false,
-                            slotKey: spec.slotIndex
-                        )
-                    )
-                }
-            }
-        }
-
-        if !updates.isEmpty {
-            observer.suppressSelfMutations(duration: 0.35)
-            liveFramePusher.push(updates: updates)
-        }
-
-        return newWeights
     }
 
     private func resolveDropTarget(

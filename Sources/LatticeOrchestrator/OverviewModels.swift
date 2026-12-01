@@ -145,6 +145,29 @@ public struct DividerOverlayItem: Equatable, Identifiable, Sendable {
     }
 }
 
+/// Lightweight 120Hz preview payload rendered while dragging an internal divider (zero live AX writes).
+public struct DividerDragPreview: Equatable, Sendable {
+    public var dividerRectAppKit: Rect
+    public var displayFrameAppKit: Rect
+    public var tileRectsAppKit: [Rect]
+    public var highlightedSlotIndices: Set<Int>
+    public var ratioLabel: String?
+
+    public init(
+        dividerRectAppKit: Rect,
+        displayFrameAppKit: Rect,
+        tileRectsAppKit: [Rect],
+        highlightedSlotIndices: Set<Int>,
+        ratioLabel: String? = nil
+    ) {
+        self.dividerRectAppKit = dividerRectAppKit
+        self.displayFrameAppKit = displayFrameAppKit
+        self.tileRectsAppKit = tileRectsAppKit
+        self.highlightedSlotIndices = highlightedSlotIndices
+        self.ratioLabel = ratioLabel
+    }
+}
+
 /// Immutable snapshot driving the built-in Per-Display x Per-Tile Overview Panel.
 public struct OverviewSnapshot: Equatable, Sendable {
     public var displays: [OverviewDisplaySection]

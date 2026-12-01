@@ -207,22 +207,68 @@ struct TilingControllerDragAbortTests {
         )
     }
 
-    @Test("togglePause mid-divider-drag clears session, restores tucked background window and AXEnhancedUI, and suppresses reconcile")
-    func togglePauseAbortsDividerDragCleanly() {
+    @Test("Preview divider drag performs 0 AX writes mid-drag and finishDividerDrag commits all foreground + stacked windows in one parallel burst")
+    func previewDividerDragAndOneShotCommit() {
         let fixture = makeTwoColumnStackedFixture()
         defer { fixture.cleanup() }
 
-        let beginRect = fixture.controller.beginDividerDrag(fixture.divider, at: Point(x: 800, y: 500))
-        #expect(beginRect != nil)
+        let beginPreview = fixture.controller.beginDividerDrag(fixture.divider, at: Point(x: 800, y: 500))
+        #expect(beginPreview != nil)
+        #expect(beginPreview?.tileRectsAppKit.count == 2)
+        #expect(beginPreview?.highlightedSlotIndices == [0, 1])
+        #expect(beginPreview?.ratioLabel == "50% · 50%")
         #expect(fixture.controller.isDragging)
         #expect(fixture.controller.isDividerDragging)
         #expect(fixture.controller.isInteractionPausedForTesting)
         #expect(fixture.controller.hasActiveDividerDragForTesting)
 
-        let movedRect = fixture.controller.updateDividerDrag(at: Point(x: 620, y: 500))
-        #expect(movedRect != nil)
+        let movedPreview = fixture.controller.updateDividerDrag(at: Point(x: 620, y: 500))
+        #expect(movedPreview != nil)
+        if let beginPreview, let movedPreview {
+            #expect(movedPreview.tileRectsAppKit[0].width < beginPreview.tileRectsAppKit[0].width)
+            #expect(movedPreview.tileRectsAppKit[1].width > beginPreview.tileRectsAppKit[1].width)
+        }
+        // Strictly 0 AX IPCs while dragging!
+        #expect(fixture.backend.snapshotEvents().isEmpty)
 
-        // Trigger Pause mid-drag while mouse button is still down (no mouseUp will arrive).
+        fixture.controller.finishDividerDrag(at: Point(x: 620, y: 500))
+
+        #expect(!fixture.controller.isDragging)
+        #expect(!fixture.controller.isDividerDragging)
+        #expect(!fixture.controller.hasActiveDividerDragForTesting)
+        #expect(!fixture.controller.isInteractionPausedForTesting)
+        #expect(fixture.backend.isEnhancedUIEnabled())
+
+        let leftApplied = fixture.backend.frame(for: 10)
+        let backApplied = fixture.backend.frame(for: 11)
+        let rightApplied = fixture.backend.frame(for: 20)
+        #expect(leftApplied != nil && backApplied != nil && rightApplied != nil)
+        #expect(leftApplied?.approximatelyEquals(backApplied ?? .zero, tolerance: 0.5) == true)
+        #expect((leftApplied?.width ?? 0) < fixture.initialLeftFrame.width)
+        #expect((rightApplied?.width ?? 0) > fixture.initialRightFrame.width)
+
+        // Active window 10 must be raised after restoring stacked background window 11.
+        let events = fixture.backend.snapshotEvents()
+        let lastMove11 = events.lastIndex {
+            if case .setSize(11, _) = $0 { return true }
+            if case .setPosition(11, _) = $0 { return true }
+            return false
+        }
+        let raise10 = events.lastIndex { $0 == .raiseWindow(10) }
+        #expect(lastMove11 != nil && raise10 != nil)
+        if let m = lastMove11, let r = raise10 {
+            #expect(m < r)
+        }
+    }
+
+    @Test("togglePause mid-divider-drag clears session with 0 AX writes and suppresses reconcile")
+    func togglePauseAbortsDividerDragCleanly() {
+        let fixture = makeTwoColumnStackedFixture()
+        defer { fixture.cleanup() }
+
+        #expect(fixture.controller.beginDividerDrag(fixture.divider, at: Point(x: 800, y: 500)) != nil)
+        #expect(fixture.controller.updateDividerDrag(at: Point(x: 620, y: 500)) != nil)
+
         fixture.controller.togglePause()
 
         #expect(fixture.controller.preferences.preferences.isPaused)
@@ -231,35 +277,11 @@ struct TilingControllerDragAbortTests {
         #expect(!fixture.controller.hasActiveDividerDragForTesting)
         #expect(!fixture.controller.isInteractionPausedForTesting)
         #expect(!fixture.controller.hasPendingSettleRecheckForTesting)
-        #expect(fixture.backend.isEnhancedUIEnabled())
-
-        // Background stacked window 11 must be restored to its full pre-drag slot frame (position before size).
-        let restoredBackFrame = fixture.backend.frame(for: 11)
-        #expect(restoredBackFrame?.approximatelyEquals(fixture.initialLeftFrame, tolerance: 1.0) == true)
-
-        let events = fixture.backend.snapshotEvents()
-        let lastPos11 = events.lastIndex {
-            if case .setPosition(11, let p) = $0 {
-                return abs(p.x - fixture.initialLeftFrame.x) < 1 && abs(p.y - fixture.initialLeftFrame.y) < 1
-            }
-            return false
-        }
-        let lastSize11 = events.lastIndex {
-            if case .setSize(11, let s) = $0 {
-                return abs(s.width - fixture.initialLeftFrame.width) < 1 && abs(s.height - fixture.initialLeftFrame.height) < 1
-            }
-            return false
-        }
-        #expect(lastPos11 != nil && lastSize11 != nil)
-        if let p = lastPos11, let s = lastSize11 {
-            #expect(p < s)
-        }
-
-        // Subsequent drag updates after external abort must return nil so DividerOverlayController unwinds immediately.
+        #expect(fixture.backend.snapshotEvents().isEmpty)
         #expect(fixture.controller.updateDividerDrag(at: Point(x: 540, y: 500)) == nil)
     }
 
-    @Test("openOverview mid-divider-drag unwinds drag session, restores tucked windows & AXEnhancedUI, and suppresses reconcile")
+    @Test("openOverview mid-divider-drag unwinds preview session cleanly with 0 AX writes and suppresses reconcile")
     func openOverviewAbortsDividerDragCleanly() {
         let fixture = makeTwoColumnStackedFixture()
         defer { fixture.cleanup() }
@@ -275,47 +297,33 @@ struct TilingControllerDragAbortTests {
         #expect(!fixture.controller.hasActiveDividerDragForTesting)
         #expect(!fixture.controller.isInteractionPausedForTesting)
         #expect(!fixture.controller.hasPendingSettleRecheckForTesting)
-        #expect(fixture.backend.isEnhancedUIEnabled())
-        #expect(fixture.backend.frame(for: 11)?.approximatelyEquals(fixture.initialLeftFrame, tolerance: 1.0) == true)
-        #expect(fixture.backend.frame(for: 20)?.approximatelyEquals(fixture.initialRightFrame, tolerance: 1.0) == true)
+        #expect(fixture.backend.snapshotEvents().isEmpty)
     }
 
-    @Test("Non-retiling early-return hotkey mid-divider-drag aborts cleanly AND schedules settle reconciliation")
-    func nonRetilingHotKeyMidDividerDragSchedulesReconcile() {
+    @Test("Non-retiling hotkey and Space change mid-divider-drag unwind preview session cleanly")
+    func hotkeyAndSpaceChangeAbortPreviewDragCleanly() {
         let fixture = makeTwoColumnStackedFixture()
         defer { fixture.cleanup() }
 
         #expect(fixture.controller.beginDividerDrag(fixture.divider, at: Point(x: 800, y: 500)) != nil)
         #expect(fixture.controller.updateDividerDrag(at: Point(x: 640, y: 500)) != nil)
 
-        // Slot 0 is already focused on the leftmost column, so focusLeft returns early without retiling.
         fixture.controller.dispatchHotKeyForTesting(.focusLeft)
-
         #expect(!fixture.controller.isDragging)
         #expect(!fixture.controller.isDividerDragging)
         #expect(!fixture.controller.hasActiveDividerDragForTesting)
         #expect(!fixture.controller.isInteractionPausedForTesting)
-        #expect(fixture.controller.hasPendingSettleRecheckForTesting)
-        #expect(fixture.backend.isEnhancedUIEnabled())
-        #expect(fixture.backend.frame(for: 11)?.approximatelyEquals(fixture.initialLeftFrame, tolerance: 1.0) == true)
-    }
-
-    @Test("Space change mid-divider-drag aborts drag session and restores tucked windows & AXEnhancedUI")
-    func spaceChangeMidDividerDragAbortsCleanly() {
-        let fixture = makeTwoColumnStackedFixture()
-        defer { fixture.cleanup() }
+        #expect(fixture.backend.snapshotEvents().isEmpty)
 
         #expect(fixture.controller.beginDividerDrag(fixture.divider, at: Point(x: 800, y: 500)) != nil)
         #expect(fixture.controller.updateDividerDrag(at: Point(x: 680, y: 500)) != nil)
 
         fixture.controller.dispatchSystemEventForTesting(.spaceChanged)
-
         #expect(!fixture.controller.isDragging)
         #expect(!fixture.controller.isDividerDragging)
         #expect(!fixture.controller.hasActiveDividerDragForTesting)
         #expect(!fixture.controller.isInteractionPausedForTesting)
-        #expect(fixture.backend.isEnhancedUIEnabled())
-        #expect(fixture.backend.frame(for: 11)?.approximatelyEquals(fixture.initialLeftFrame, tolerance: 1.0) == true)
+        #expect(fixture.backend.snapshotEvents().isEmpty)
     }
 
     @Test("Trailing finishCardDrag and cancelCardDrag after external abort do not clobber another active drag session")
@@ -328,14 +336,12 @@ struct TilingControllerDragAbortTests {
         #expect(fixture.controller.hasActiveCardDragForTesting)
         #expect(fixture.controller.isInteractionPausedForTesting)
 
-        // Externally abort via divider drag start (or hotkey); cardDragSession is now nil while divider drag is active.
         #expect(fixture.controller.beginDividerDrag(fixture.divider, at: Point(x: 800, y: 500)) != nil)
         #expect(!fixture.controller.isCardDragging)
         #expect(!fixture.controller.hasActiveCardDragForTesting)
         #expect(fixture.controller.isDividerDragging)
         #expect(fixture.controller.isInteractionPausedForTesting)
 
-        // Trailing mouseUp/cancel from the aborted card drag MUST NOT reset observer.isInteractionPaused!
         fixture.controller.finishCardDrag(at: Point(x: 900, y: 500), modifiers: [])
         fixture.controller.cancelCardDrag()
 
@@ -343,7 +349,6 @@ struct TilingControllerDragAbortTests {
         #expect(fixture.controller.hasActiveDividerDragForTesting)
         #expect(fixture.controller.isInteractionPausedForTesting)
 
-        // Clean up active divider drag.
         fixture.controller.cancelDividerDrag()
         #expect(!fixture.controller.isDividerDragging)
         #expect(!fixture.controller.isInteractionPausedForTesting)
